@@ -1,2 +1,3 @@
 .vscode/
 __pycache__/
+dataset/EGD_Colonoscopy_preprocessed.csv
