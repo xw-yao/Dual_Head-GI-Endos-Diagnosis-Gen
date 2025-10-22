@@ -1,5 +1,3 @@
 .vscode/
 __pycache__/
 dataset/EGD_Colonoscopy_preprocessed.csv
-notebook/losses.ipynb
-notebook/losses.ipynb
