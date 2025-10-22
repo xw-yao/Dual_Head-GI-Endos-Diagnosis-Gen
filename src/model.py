@@ -24,6 +24,10 @@ class DualHeadLM(nn.Module):
         )
         self.struct_spec = struct_spec
 
+         # ---- sanity check for struct_spec ----
+        assert struct_spec is not None and hasattr(struct_spec, "total_dim"), \
+            "[DualHeadLM] struct_spec must be a StructSpec with .total_dim and .slots"
+
         # backbone shape/device/dtype
         d_model = self.backbone.get_input_embeddings().weight.shape[1]
         bb_param = next(self.backbone.parameters())
@@ -39,6 +43,14 @@ class DualHeadLM(nn.Module):
 
         self.eos_fc1 = nn.Linear(hidden_dim, hidden_dim // 2, device=bb_device, dtype=bb_dtype)
         self.eos_fc2 = nn.Linear(hidden_dim // 2, len(struct_spec.slots), device=bb_device, dtype=bb_dtype)
+        
+        # ---- shape sanity checks ----
+        assert self.struct_head_fc2.out_features == struct_spec.total_dim, \
+            f"[DualHeadLM] struct_head_fc2.out_features={self.struct_head_fc2.out_features} vs spec.total_dim={struct_spec.total_dim}"
+        assert self.eos_fc2.out_features == len(struct_spec.slots), \
+            f"[DualHeadLM] eos_fc2.out_features={self.eos_fc2.out_features} vs num_slots={len(struct_spec.slots)}"
+        
+        print(f"[init] struct_dim={self.struct_head_fc2.out_features}  num_slots={len(struct_spec.slots)}")
 
         self.act = nn.GELU()
         # LM head is inside backbone; expose a handle if you want
