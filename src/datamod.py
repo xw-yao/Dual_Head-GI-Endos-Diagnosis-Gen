@@ -1,44 +1,97 @@
-# -*- coding: utf-8 -*-
+# src/datamod.py
+
 import json, torch
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
-from typing import Dict, Any
+from typing import Dict, Any, Optional, List
 from .schema import StructSpec
 from .field_dict import ALLOWED_EXAM_TYPES, classes_for_slot
 
 PAD_IGNORE = -100  # for LM loss only
 
+# ---------------- helpers ----------------
+def _ensure_dict(obj):
+    if isinstance(obj, str):
+        return json.loads(obj)
+    return dict(obj)
+
+def _norm_exam(exam_val) -> Optional[str]:
+    """
+    Normalize exam to 'EGD' or 'Colonoscopy' if possible; otherwise return None.
+    Accepts 'EGD'/'Colonoscopy' (any case/spacing) or 0/1.
+    """
+    if exam_val is None:
+        return None
+    if isinstance(exam_val, (int, float)):
+        try:
+            return ("EGD", "Colonoscopy")[int(exam_val)]
+        except Exception:
+            return None
+    s = str(exam_val).strip().lower()
+    if s in {"egd", "0"}:
+        return "EGD"
+    if s in {"colonoscopy", "1"}:
+        return "Colonoscopy"
+    # If already one of the allowed keys (case-sensitive), return as-is
+    if s == "egd":
+        return "EGD"
+    if s == "colonoscopy":
+        return "Colonoscopy"
+    return None
+
+def _union_classes(slot: str) -> List[str]:
+    u = set()
+    for ex in ALLOWED_EXAM_TYPES:          # {"EGD", "Colonoscopy"}
+        u.update(classes_for_slot(slot, ex))
+    return sorted(u)
+
+# ---------------- dataset ----------------
 class EndoDataset(Dataset):
     """
-    Expects a pandas.DataFrame-like 'rows' (list of dicts) with columns:
+    Expects rows with:
       - '镜下所见' (input text)
       - '诊断/建议' (target text)
-      - 'exam_type_id' (str: 'EGD' or 'Colonoscopy' or int you mapped)
+      - 'exam_type_id' ('EGD'/'Colonoscopy' or 0/1)
       - 'headB_labels' (JSON string or dict of slot->value)
     """
     def __init__(self,
                  rows,
                  tokenizer: PreTrainedTokenizerBase,
-                 struct_specs: Dict[str, StructSpec],   # {"EGD": spec, "Colonoscopy": spec}
+                 struct_specs: Dict[str, StructSpec],   # {"EGD": spec, "Colonoscopy": spec} or {"ALL": spec}
                  max_input=512, max_target=256):
         self.rows = rows
         self.tok = tokenizer
         self.struct_specs = struct_specs
         self.max_input = max_input
         self.max_target = max_target
+        self._unified = ("ALL" in struct_specs) and (len(struct_specs) == 1)
+        # Optional one-time debug:
+        # print(f"[EndoDataset] unified={self._unified}  available_specs={list(self.struct_specs.keys())}")
 
-    def __len__(self): return len(self.rows)
+    def __len__(self): 
+        return len(self.rows)
 
-    def _spec_for_exam(self, exam_type: str) -> StructSpec:
-        if exam_type not in self.struct_specs:
-            raise KeyError(f"Unknown exam_type: {exam_type}")
-        return self.struct_specs[exam_type]
+    def _spec_for_exam(self, exam_type: Optional[str]) -> StructSpec:
+        # Unified: always use the unioned spec
+        if self._unified:
+            return self.struct_specs["ALL"]
+        # Scoped: normalize then select
+        ex = _norm_exam(exam_type)
+        if ex in self.struct_specs:
+            return self.struct_specs[ex]
+        raise KeyError(f"Unknown exam_type: {exam_type!r} (normalized: {ex!r}); "
+                       f"available specs: {list(self.struct_specs.keys())}")
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         r = self.rows[idx]
         inp = str(r["镜下所见"]).strip()
         tgt = str(r["诊断/建议"]).strip()
-        exam = r["exam_type_id"] if isinstance(r["exam_type_id"], str) else ALLOWED_EXAM_TYPES[int(r["exam_type_id"])]
+
+        # normalize exam
+        raw_exam = r.get("exam_type_id")
+        exam_norm = _norm_exam(raw_exam)
+        # For unified dataset use a sentinel exam label "ALL"
+        exam_for_pack = "ALL" if self._unified else exam_norm
 
         # tokenize
         enc = self.tok(inp, max_length=self.max_input, truncation=True, padding="max_length", return_tensors="pt")
@@ -51,32 +104,28 @@ class EndoDataset(Dataset):
         attention_mask = enc["attention_mask"].squeeze(0)
 
         # struct labels
-        spec = self._spec_for_exam(exam)
-        labels_struct = pack_struct_labels(r["headB_labels"], spec, exam)
+        spec = self._spec_for_exam(exam_norm)
+        labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_for_pack)
         labels_eos = make_eos_targets(r["headB_labels"], spec)
 
         return {
-            "exam_type": exam,
+            "exam_type": (exam_norm if not self._unified else "ALL"),
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels_text": labels_text,
-            "labels_struct": labels_struct,   # shape [spec.total_dim], float
-            "labels_eos": labels_eos          # shape [len(spec.slots)], float {0,1}
+            "labels_struct": labels_struct,   # [spec.total_dim], float
+            "labels_eos": labels_eos          # [len(spec.slots)], float {0,1}
         }
 
-def _ensure_dict(obj):
-    if isinstance(obj, str):
-        return json.loads(obj)
-    return dict(obj)
-
+# ---------------- label packing ----------------
 def _flatten_labels(headB_labels: dict) -> dict:
     """
-    Flattens known namespaces and aggregates lesion info to a simple slot->value dict:
-      - segment: first of 'segments' list (string)
-      - lesion_type: union of all lesion['type'] (list of strings)
-      - size_bucket: the largest bucket across lesions (string from FIELD_DICT['size']['buckets'])
-      - actions: pass-through (list or string)
-      - colonoscopy_quality.* and egd_specific.* hoisted to top level
+    Flattens namespaces to a simple slot->value dict:
+      - segment: first of 'segments'
+      - lesion_type: union of all lesion['type'] (list)
+      - size_bucket: largest bucket across lesions
+      - actions: pass-through
+      - colonoscopy_quality.* and egd_specific.* hoisted
     """
     d = _ensure_dict(headB_labels)
     out = {}
@@ -92,9 +141,7 @@ def _flatten_labels(headB_labels: dict) -> dict:
 
     # 3) lesions aggregation
     lesions = d.get("lesions", [])
-    # union of lesion types
     lesion_types = []
-    # pick largest size bucket across lesions
     buckets_order = ["<5mm", "5-9mm", "1-2cm", ">2cm"]
     max_bucket_idx = -1
     for L in lesions if isinstance(lesions, list) else []:
@@ -111,10 +158,8 @@ def _flatten_labels(headB_labels: dict) -> dict:
             sb = L.get("size_bucket")
             if isinstance(sb, str) and sb in buckets_order:
                 max_bucket_idx = max(max_bucket_idx, buckets_order.index(sb))
-    # dedup types
     if lesion_types:
         out["lesion_type"] = sorted(list({x for x in lesion_types}))
-    # largest size bucket
     if max_bucket_idx >= 0:
         out["size_bucket"] = buckets_order[max_bucket_idx]
 
@@ -131,7 +176,7 @@ def _flatten_labels(headB_labels: dict) -> dict:
         for k, v in egd.items():
             out[k] = v
 
-    # passthrough any already-flat known keys (won’t override computed)
+    # passthrough already-flat known keys (won’t override computed)
     for k in ("segment", "lesion_type", "size_bucket", "count"):
         if k in d and k not in out:
             out[k] = d[k]
@@ -139,8 +184,17 @@ def _flatten_labels(headB_labels: dict) -> dict:
     return out
 
 def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.Tensor:
+    """
+    Map flat labels to a packed multi-slot vector per StructSpec.
+    If exam_type == 'ALL', use unioned classes for indexing.
+    """
     flat = _flatten_labels(_ensure_dict(headB_labels))
     vec = torch.zeros(spec.total_dim, dtype=torch.float32)
+
+    def _class_names(slot_name: str) -> List[str]:
+        if exam_type == "ALL":
+            return _union_classes(slot_name)
+        return classes_for_slot(slot_name, exam_type)
 
     def _to_index(value, slot_name: str):
         if value is None:
@@ -148,7 +202,7 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
         if isinstance(value, (int, float)) and float(value).is_integer():
             return int(value)
         if isinstance(value, str):
-            names = classes_for_slot(slot_name, exam_type)
+            names = _class_names(slot_name)
             try:
                 return names.index(value)
             except ValueError:
@@ -180,11 +234,11 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
             if v is not None:
                 try:
                     vec[s.start_idx] = float(v)
-                except:
+                except Exception:
                     pass
 
         else:
-            # ordinals/ranges are represented as categorical (0..C-1)
+            # ordinals/ranges represented as categorical (0..C-1)
             idx = _to_index(v, s.name)
             if 0 <= idx < s.num_classes:
                 vec[s.start_idx + idx] = 1.0
@@ -212,8 +266,7 @@ def make_eos_targets(headB_labels, spec: StructSpec) -> torch.Tensor:
             try:
                 _ = float(v)
                 present = 1
-            except:
+            except Exception:
                 present = 0
         tgt[i] = float(present)
     return tgt
-
