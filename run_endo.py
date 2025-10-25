@@ -9,7 +9,7 @@ from transformers import AutoTokenizer, get_scheduler
 
 # local imports (your package)
 from src.schema import build_struct_spec
-from src.datamod import EndoDataset
+from src.datamod import EndoDataset, PAD_IGNORE
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
 from src.losses import total_loss, LossWeights
@@ -186,6 +186,13 @@ def main():
 
     W = LossWeights(args.w_text, args.w_struct, args.w_eos)
 
+    precision_mode = (
+        "fp16" if args.fp16 else
+        "bf16" if args.bf16 else
+        "fp32"
+    )
+    print(f"[precision] mode={precision_mode}  autocast={use_autocast}  dtype={autocast_dtype}")
+
     # -------- Save Config & Init W&B --------
     # Build config in-memory ALWAYS, write to disk ONLY if --save
     cfg_to_save = {**vars(args), "loss_weights": asdict(W)}
@@ -228,23 +235,74 @@ def main():
             labels_text    = batch["labels_text"].to(device)
             labels_struct  = batch["labels_struct"].to(device)
             labels_eos     = batch["labels_eos"].to(device)
+            
+            # ---- Quick debug label inspection ----
+            # if step <= 3:
+            #     print(f"[dbg] LM valid tokens: {int((labels_text != -100).sum())}")
+            #     print(f"[dbg] Struct positives: {(labels_struct > 0).sum().item()}  | EOS positives: {(labels_eos > 0).sum().item()}")
+            #     if wandb_run is not None:
+            #         wandb.log({
+            #             "debug/struct_pos": float((labels_struct > 0).sum()),
+            #             "debug/eos_pos": float((labels_eos > 0).sum())
+            #         }, step=global_step)
 
-            with torch.amp.autocast(dtype=autocast_dtype) if use_autocast else torch.autocast("cpu", enabled=False):
+            with torch.amp.autocast(device_type="cuda" if torch.cuda.is_available() else "cpu", dtype=autocast_dtype, enabled=use_autocast):
                 lm_logits, struct_logits, eos_logits = model(input_ids=input_ids, attention_mask=attention_mask)
                 loss, parts = total_loss(
                     lm_logits, labels_text, struct_logits, labels_struct, eos_logits, labels_eos, spec, W
                 )
-            
-                # <-- do the shape check once, on the very first batch of the run
+                
+                # ---- non-finite loss guard (every batch) ----
+                if not torch.isfinite(loss):
+                    print(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
+                    optim.zero_grad(set_to_none=True)
+                    continue
+
+                # Optional visibility into LM targets
+                lm_valid = int((labels_text != PAD_IGNORE).sum().item())
+                if lm_valid == 0:
+                    print(f"[warn] ep{ep} step{step}: zero LM targets in batch; continuing")
+                    # you can choose to continue; lm_loss will return 0.0 now
+
+                # Skip non-finite losses (defensive during debugging)
+                if not torch.isfinite(torch.as_tensor(parts["L_total"])):
+                    print(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
+                    optim.zero_grad(set_to_none=True)
+                    continue
+
+                # ---- one-time diagnostics & shape sanity ----
                 if not did_shape_assert:
+                    # 1) Check all logits for NaNs / Infs
+                    for nm, t in [
+                        ("lm_logits", lm_logits),
+                        ("struct_logits", struct_logits),
+                        ("eos_logits", eos_logits),
+                    ]:
+                        if not torch.isfinite(t).all():
+                            nf = (~torch.isfinite(t)).sum().item()
+                            print(f"[nan] {nm} has {nf} non-finite values, shape={tuple(t.shape)}")
+                            raise RuntimeError(f"Non-finite {nm}")
+
+                    # 2) Check labels for NaNs / Infs
+                    for nm, t in [
+                        ("labels_struct", labels_struct),
+                        ("labels_eos", labels_eos),
+                        ("labels_text", labels_text.float()),
+                    ]:
+                        if not torch.isfinite(t).all():
+                            print(f"[nan] {nm} has non-finite values")
+                            raise RuntimeError(f"Non-finite {nm}")
+
+                    # 3) Shape match once
                     sdim, edim = struct_logits.shape[-1], eos_logits.shape[-1]
                     if sdim != spec.total_dim or edim != len(spec.slots):
                         print(
                             f"[shape-mismatch] struct_logits={struct_logits.shape}, eos_logits={eos_logits.shape}, "
                             f"spec.total_dim={spec.total_dim}, num_slots={len(spec.slots)}"
-                            )
+                        )
                     assert sdim == spec.total_dim and edim == len(spec.slots)
                     print(f"[shape-ok] struct={sdim}, eos={edim} matched spec.")
+
                     did_shape_assert = True
 
             # scale for accumulation
@@ -264,6 +322,8 @@ def main():
                         scaler.unscale_(optim)
                     # Capture grad norm via clip helper (returns total norm)
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()
+                    if wandb_run is not None:
+                        wandb.log({"train/grad_norm": float(grad_norm)}, step=global_step)
                 if scaler.is_enabled():
                     scaler.step(optim)
                     scaler.update()
@@ -343,3 +403,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
