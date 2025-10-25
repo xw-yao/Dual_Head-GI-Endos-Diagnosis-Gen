@@ -20,7 +20,7 @@ class DualHeadLM(nn.Module):
         self.backbone = AutoModelForCausalLM.from_pretrained(
             model_name,
             trust_remote_code=True,
-            dtype=(torch.float16 if torch.cuda.is_available() else torch.float32),
+            dtype=torch.float32,
         )
         self.struct_spec = struct_spec
 
