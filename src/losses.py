@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# losses.py
 
 import torch
 import torch.nn as nn
@@ -9,42 +9,37 @@ from .schema import StructSpec
 
 IGNORE_INDEX = -100  # for LM labels
 
-# ----------------------------
-# Head-A: text (LM) loss
-# ----------------------------
-# def lm_loss(
-#     lm_logits: torch.Tensor,  # [B, T, V]
-#     labels_text: torch.Tensor,  # [B, T], pad masked to -100
-#     ignore_index: int = IGNORE_INDEX,
-# ) -> torch.Tensor:
-#     return F.cross_entropy(
-#         lm_logits.reshape(-1, lm_logits.size(-1)),
-#         labels_text.reshape(-1),
-#         ignore_index=ignore_index,
-#     )
-
 def lm_loss(
-    lm_logits: torch.Tensor,  # [B, T_log, V]
-    labels_text: torch.Tensor,  # [B, T_lab]
+    lm_logits: torch.Tensor,   # [B, T_log, V]
+    labels_text: torch.Tensor, # [B, T_lab]
     ignore_index: int = IGNORE_INDEX,
 ) -> torch.Tensor:
     B, T_log, V = lm_logits.shape
     T_lab = labels_text.shape[1]
 
-    # Align lengths for now: take the last T_lab logits
-    # (Assumes targets correspond to the continuation after the prompt)
+    # Align time dims (defensive)
     if T_log != T_lab:
         if T_log > T_lab:
-            lm_logits = lm_logits[:, T_log - T_lab :, :]  # keep last T_lab steps
+            lm_logits = lm_logits[:, T_log - T_lab :, :]
         else:
-            # very unlikely for your setup, but handle anyway by trimming labels
             labels_text = labels_text[:, labels_text.shape[1] - T_log :]
 
-    return F.cross_entropy(
-        lm_logits.contiguous().view(-1, lm_logits.size(-1)),
-        labels_text.contiguous().view(-1),
-        ignore_index=ignore_index,
+    # Flatten
+    logits_flat = lm_logits.contiguous().view(-1, V)
+    labels_flat = labels_text.contiguous().view(-1)
+
+    # If ALL labels are ignore_index, return 0 (not nan)
+    valid_mask = labels_flat.ne(ignore_index)
+    valid_count = valid_mask.sum()
+    if valid_count == 0:
+        return logits_flat.new_zeros(())  # scalar 0.0 on correct device/dtype
+
+    # Compute loss only on valid positions
+    loss_per_token = F.cross_entropy(
+        logits_flat, labels_flat, ignore_index=ignore_index, reduction="none"
     )
+    loss = loss_per_token[valid_mask].mean()
+    return loss
 
 # ----------------------------
 # Head-B: structured loss
@@ -134,19 +129,30 @@ class LossWeights:
     w_struct: float = 1.0
     w_eos: float = 0.5
 
+def _bce_logits_safe(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    # targets may contain tiny numeric noise; clamp to [0,1], replace NaNs/Infs
+    tgt = torch.nan_to_num(targets, nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+    # BCEWithLogits is numerically-stable; mean reduction avoids /0
+    return F.binary_cross_entropy_with_logits(logits, tgt, reduction="mean")
+
 def total_loss(
-    lm_logits: torch.Tensor, labels_text: torch.Tensor,
-    struct_logits: torch.Tensor, labels_struct: torch.Tensor,
-    eos_logits: torch.Tensor, labels_eos: torch.Tensor,
-    spec: StructSpec, w: LossWeights,
-) -> tuple[torch.Tensor, Dict[str, float]]:
-    L_text   = lm_loss(lm_logits, labels_text)
-    L_struct = struct_loss(struct_logits, labels_struct, labels_eos, spec)
-    L_eos    = eos_loss(eos_logits, labels_eos)
-    total = (w.w_text * L_text) + (w.w_struct * L_struct) + (w.w_eos * L_eos)
-    return total, {
-        "L_total": float(total.item()),
-        "L_text": float(L_text.item()),
-        "L_struct": float(L_struct.item()),
-        "L_eos": float(L_eos.item()),
+    lm_logits, labels_text,
+    struct_logits, labels_struct,
+    eos_logits, labels_eos,
+    spec, W
+):
+    # Cast logits to float32 for numerically stable loss under AMP/bf16
+    L_text  = lm_loss(lm_logits.float(), labels_text)
+    L_struct = _bce_logits_safe(struct_logits.float(), labels_struct)
+    L_eos    = _bce_logits_safe(eos_logits.float(), labels_eos)
+
+    loss = W.w_text * L_text + W.w_struct * L_struct + W.w_eos * L_eos
+
+    # Return scalar parts as floats to avoid tensor NaNs polluting running stats
+    parts = {
+        "L_total": float(loss.detach().cpu()),
+        "L_text":  float(L_text.detach().cpu()),
+        "L_struct":float(L_struct.detach().cpu()),
+        "L_eos":   float(L_eos.detach().cpu()),
     }
+    return loss, parts
