@@ -58,25 +58,47 @@ class EndoDataset(Dataset):
                  rows,
                  tokenizer: PreTrainedTokenizerBase,
                  struct_specs: Dict[str, StructSpec],   # {"EGD": spec, "Colonoscopy": spec} or {"ALL": spec}
-                 max_input=512, max_target=256):
+                 max_input=512, max_target=256,
+                 use_instruct: bool = False):
         self.rows = rows
         self.tok = tokenizer
         self.struct_specs = struct_specs
         self.max_input = max_input
         self.max_target = max_target
+        self.use_instruct = use_instruct
         self._unified = ("ALL" in struct_specs) and (len(struct_specs) == 1)
-        # Optional one-time debug:
         # print(f"[EndoDataset] unified={self._unified}  available_specs={list(self.struct_specs.keys())}")
 
-    def __len__(self): 
+    def __len__(self) -> int:
         return len(self.rows)
+
+    def _norm_exam(self, ex) -> str:
+        # converts exam_type_id to "EGD" / "Colonoscopy"
+        if isinstance(ex, str):
+            return ex.strip()
+        from .field_dict import ALLOWED_EXAM_TYPES
+        return ALLOWED_EXAM_TYPES[int(ex)]
+
+    @staticmethod
+    def _format_headA_prompt(obs: str, diag: str, adv: str) -> tuple[str, str]:
+        """
+        Build the instruction-style prompt/target for Head-A (text).
+        - obs: 镜下所见
+        - diag: 诊断文本
+        - adv: 建议文本
+        Returns: (prompt_input, target_output)
+        """
+        instr = "<INSTR>请根据以下“镜下所见”生成【诊断】和【建议】。</INSTR>"
+        inp   = f"<INPUT>\n{obs}\n</INPUT>"
+        tgt   = f"<DIAG>{diag}</DIAG> <ADV>{adv}</ADV>"
+        return f"{instr}\n\n{inp}", tgt
 
     def _spec_for_exam(self, exam_type: Optional[str]) -> StructSpec:
         # Unified: always use the unioned spec
         if self._unified:
             return self.struct_specs["ALL"]
         # Scoped: normalize then select
-        ex = _norm_exam(exam_type)
+        ex = self._norm_exam(exam_type)
         if ex in self.struct_specs:
             return self.struct_specs[ex]
         raise KeyError(f"Unknown exam_type: {exam_type!r} (normalized: {ex!r}); "
@@ -84,29 +106,44 @@ class EndoDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         r = self.rows[idx]
-        inp = str(r["镜下所见"]).strip()
-        tgt = str(r["诊断/建议"]).strip()
+        raw_obs = str(r["镜下所见"]).strip()
 
-        # normalize exam
-        raw_exam = r.get("exam_type_id")
-        exam_norm = _norm_exam(raw_exam)
-        # For unified dataset use a sentinel exam label "ALL"
-        exam_for_pack = "ALL" if self._unified else exam_norm
+        # Target fields (prefer split columns; fallback to combined)
+        diag_txt = str(r.get("诊断", r.get("诊断/建议", ""))).strip()
+        adv_txt  = str(r.get("建议", "")).strip()
+        if not diag_txt and "诊断/建议" in r:
+            diag_txt = str(r["诊断/建议"]).strip()
 
-        # tokenize
-        enc = self.tok(inp, max_length=self.max_input, truncation=True, padding="max_length", return_tensors="pt")
-        dec = self.tok(tgt, max_length=self.max_target, truncation=True, padding="max_length", return_tensors="pt")
+        # Build Head-A text (plain vs instruction)
+        if self.use_instruct:
+            inp_text, tgt_text = self._format_headA_prompt(raw_obs, diag_txt, adv_txt)
+        else:
+            combined = r.get("诊断/建议", None)
+            tgt_text = str(combined if combined is not None else f"{diag_txt} {adv_txt}".strip()).strip()
+            inp_text = raw_obs
+
+        # Tokenize
+        enc = self.tok(inp_text, max_length=self.max_input, truncation=True, padding="max_length", return_tensors="pt")
+        dec = self.tok(tgt_text, max_length=self.max_target, truncation=True, padding="max_length", return_tensors="pt")
 
         labels_text = dec["input_ids"].squeeze(0)
-        labels_text[dec["attention_mask"].squeeze(0) == 0] = PAD_IGNORE  # mask pad
+        labels_text[dec["attention_mask"].squeeze(0) == 0] = PAD_IGNORE
 
-        input_ids = enc["input_ids"].squeeze(0)
+        input_ids      = enc["input_ids"].squeeze(0)
         attention_mask = enc["attention_mask"].squeeze(0)
 
-        # struct labels
-        spec = self._spec_for_exam(exam_norm)
+        # ----- exam & spec selection -----
+        exam_raw  = r["exam_type_id"]
+        exam_norm = self._norm_exam(exam_raw)               # "EGD"/"Colonoscopy"
+        spec_key  = "ALL" if self._unified else exam_norm   # which spec dict to use
+        spec      = self._spec_for_exam(spec_key)
+
+        # For packing labels: pass "ALL" when unified so indices match unioned classes
+        exam_for_pack = "ALL" if self._unified else exam_norm
+
+        # Structured labels
         labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_for_pack)
-        labels_eos = make_eos_targets(r["headB_labels"], spec)
+        labels_eos    = make_eos_targets(r["headB_labels"], spec)
 
         return {
             "exam_type": (exam_norm if not self._unified else "ALL"),
