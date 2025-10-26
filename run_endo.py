@@ -2,6 +2,7 @@
 
 import os, math, json, argparse, random, time, wandb
 from dataclasses import asdict
+import pandas as pd
 
 import torch
 from torch.utils.data import DataLoader
@@ -36,6 +37,8 @@ def parse_args():
     ap.add_argument("--unified_spec", action="store_true", help="Use exam_type_scoped=False to train both exam types together")
     ap.add_argument("--max_input", type=int, default=512)
     ap.add_argument("--max_target", type=int, default=256)
+    ap.add_argument("--prompt", action="store_true",
+                help="Wrap Head-A with instruction tags (<INSTR>/<INPUT>/<DIAG>/<ADV>)")
     
     # LoRA
     ap.add_argument("--lora", action="store_true", help="Enable LoRA PEFT on the backbone")
@@ -81,7 +84,6 @@ def parse_args():
     return ap.parse_args()
 
 def load_rows(csv_path):
-    import pandas as pd
     df = pd.read_csv(csv_path)
     need = {"镜下所见","诊断/建议","exam_type_id","headB_labels"}
     missing = need - set(df.columns)
@@ -136,6 +138,16 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.base_model, use_fast=True, trust_remote_code=True)
     if tok.pad_token is None:
         tok.add_special_tokens({"pad_token": "<|pad|>"})
+   
+    # Add instruction tags so they tokenize as single tokens
+    INSTR_TOKS = ["<INSTR>", "</INSTR>", "<INPUT>", "</INPUT>", "<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]
+    tok.add_special_tokens({"additional_special_tokens": sorted(set(INSTR_TOKS + tok.additional_special_tokens))})
+
+    # Save tokenizer for later inference / consistency
+    if args.save:
+        os.makedirs(args.save_dir, exist_ok=True)
+        tok.save_pretrained(os.path.join(args.save_dir, "tokenizer"))
+        print(f"[save] tokenizer with vocab_size={len(tok)} saved to {args.save_dir}/tokenizer")
 
     # -------- Data --------
     rows = load_rows(args.csv_path)  
@@ -157,7 +169,7 @@ def main():
     print(f"[spec] kind={'ALL' if args.unified_spec else args.exam_type}  "
           f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
 
-    ds = EndoDataset(rows, tok, specs, max_input=args.max_input, max_target=args.max_target)
+    ds = EndoDataset(rows, tok, specs, max_input=args.max_input, max_target=args.max_target, use_instruct=args.prompt)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_fn)
 
     # -------- Model --------
@@ -261,17 +273,7 @@ def main():
             attention_mask = batch["attention_mask"].to(device)
             labels_text    = batch["labels_text"].to(device)
             labels_struct  = batch["labels_struct"].to(device)
-            labels_eos     = batch["labels_eos"].to(device)
-            
-            # ---- Quick debug label inspection ----
-            # if step <= 3:
-            #     print(f"[dbg] LM valid tokens: {int((labels_text != -100).sum())}")
-            #     print(f"[dbg] Struct positives: {(labels_struct > 0).sum().item()}  | EOS positives: {(labels_eos > 0).sum().item()}")
-            #     if wandb_run is not None:
-            #         wandb.log({
-            #             "debug/struct_pos": float((labels_struct > 0).sum()),
-            #             "debug/eos_pos": float((labels_eos > 0).sum())
-            #         }, step=global_step)
+            labels_eos     = batch["labels_eos"].to(device)            
 
             with torch.amp.autocast(device_type="cuda" if torch.cuda.is_available() else "cpu", dtype=autocast_dtype, enabled=use_autocast):
                 lm_logits, struct_logits, eos_logits = model(input_ids=input_ids, attention_mask=attention_mask)
