@@ -22,6 +22,10 @@ class DualHeadLM(nn.Module):
             trust_remote_code=True,
             dtype=torch.float32,
         )
+        # ensure we can access hidden states from the LM forward
+        self.backbone.config.output_hidden_states = True
+        self.backbone.config.use_cache = False  # avoids shape surprises in training
+        
         self.struct_spec = struct_spec
 
          # ---- sanity check for struct_spec ----
@@ -56,33 +60,42 @@ class DualHeadLM(nn.Module):
         # LM head is inside backbone; expose a handle if you want
         self.lm_head = self.backbone.lm_head
 
-    def forward(self, input_ids, attention_mask, labels_text=None):
-        out = self.backbone.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False)
-        last = out.last_hidden_state  # [B, T, d_model], dtype typically fp16 on GPU
+    def forward(self, input_ids=None, attention_mask=None, **kwargs):
+        out = self.backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=True,
+            use_cache=False,
+            return_dict=True,
+            **kwargs,
+        )
+        lm_logits = out.logits  # [B, T, V]
 
-        # ----- Head-B / EOS path uses SAME dtype as our head layers -----
+        if out.hidden_states is None:
+            raise RuntimeError("[DualHeadLM] hidden_states is None; ensure output_hidden_states=True")
+        seq = out.hidden_states[-1]  # [B, T, d_model]
+
+        # Masked mean-pool
+        if attention_mask is None:
+            pooled = seq.mean(dim=1)
+        else:
+            m = attention_mask.unsqueeze(-1).type_as(seq)  # [B, T, 1]
+            pooled = (seq * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
+
+        # Match head dtype/device (useful under AMP/LoRA)
         head_dtype  = self.pool.weight.dtype
         head_device = self.pool.weight.device
+        pooled = pooled.to(dtype=head_dtype, device=head_device)
 
-        # Cast attention mask to head dtype for math
-        am_head = attention_mask.to(device=head_device)
-        last_head = last.to(dtype=head_dtype, device=head_device)
+        h = self.dropout(self.act(self.pool(pooled)))
 
-        # mean-pool
-        denom = am_head.sum(1, keepdim=True).clamp_min(1)
-        pooled = (last_head * am_head.unsqueeze(-1)).sum(1) / denom
-        pooled = self.dropout(self.pool(pooled))  # (B, hidden_dim), same dtype as heads
+        # Structured head
+        h_s = self.act(self.struct_head_fc1(h))
+        struct_logits = self.struct_head_fc2(h_s)  # [B, total_dim]
 
-        # struct head
-        h = self.act(self.struct_head_fc1(pooled))
-        h = self.act(h)
-        struct_logits = self.struct_head_fc2(h)  # (B, total_dim)
-
-        # eos head
-        e = self.act(self.eos_fc1(pooled))
-        eos_logits = self.eos_fc2(self.act(e))   # (B, num_slots)
-
-        # ----- LM logits stay on backbone dtype/device -----
-        lm_logits = self.lm_head(last)           # (B, T, vocab)
+        # EOS head
+        h_e = self.act(self.eos_fc1(h))
+        eos_logits = self.eos_fc2(h_e)             # [B, num_slots]
 
         return lm_logits, struct_logits, eos_logits
+
