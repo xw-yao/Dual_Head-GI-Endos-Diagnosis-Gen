@@ -6,6 +6,7 @@ from dataclasses import asdict
 import torch
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_scheduler
+from peft import PeftModel, LoraConfig, get_peft_model, TaskType
 
 # local imports (your package)
 from src.schema import build_struct_spec
@@ -35,6 +36,12 @@ def parse_args():
     ap.add_argument("--unified_spec", action="store_true", help="Use exam_type_scoped=False to train both exam types together")
     ap.add_argument("--max_input", type=int, default=512)
     ap.add_argument("--max_target", type=int, default=256)
+    
+    # LoRA
+    ap.add_argument("--lora", action="store_true", help="Enable LoRA PEFT on the backbone")
+    ap.add_argument("--r", type=int, default=8)
+    ap.add_argument("--lora_alpha", type=int, default=16)
+    ap.add_argument("--lora_dropout", type=float, default=0.05)
 
     # train
     ap.add_argument("--epochs", type=int, default=1)
@@ -155,14 +162,35 @@ def main():
 
     # -------- Model --------
     model = DualHeadLM(model_name=args.base_model, struct_spec=spec)
+    
+    # 1) Make tokenizer/backbone shapes align BEFORE LoRA wrapping
     model.backbone.resize_token_embeddings(len(tok))
     model.backbone.config.pad_token_id = tok.pad_token_id
     model.backbone.config.eos_token_id = tok.eos_token_id
+    
+    # 2) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
+    if args.lora:
+        lora_config = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=args.r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"], 
+        )
+        model.backbone = get_peft_model(model.backbone, lora_config)
+        try:
+            model.backbone.print_trainable_parameters()
+        except Exception:
+            pass
 
     if args.resume:
-        ckpt = torch.load(args.resume, map_location="cpu")
-        model.load_state_dict(ckpt["model"], strict=False)
-        print(f"[resume] loaded weights from {args.resume}")
+        if args.lora:
+            model.backbone = PeftModel.from_pretrained(model.backbone, args.resume)
+            print(f"[resume] loaded LoRA adapter from {args.resume}")
+        else:
+            ckpt = torch.load(args.resume, map_location="cpu")
+            model.load_state_dict(ckpt["model"], strict=False)
+            print(f"[resume] loaded weights from {args.resume}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
@@ -198,7 +226,6 @@ def main():
     cfg_to_save = {**vars(args), "loss_weights": asdict(W)}
 
     if args.save:
-        os.makedirs(args.save_dir, exist_ok=True)
         train_cfg_path = os.path.join(args.save_dir, "train_config.json")
         with open(train_cfg_path, "w") as f:
             json.dump(cfg_to_save, f, ensure_ascii=False, indent=2)
@@ -377,26 +404,83 @@ def main():
 
         # save epoch ckpt
         if args.save:
-            ckpt_path = os.path.join(args.save_dir, f"epoch{ep}.pt")
-            torch.save({"model": model.state_dict(), "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, ckpt_path)
-            print(f"[save] {ckpt_path}")
+            if args.lora:
+                # Save ONLY the LoRA adapter (small) from the backbone
+                adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
+                os.makedirs(adapter_dir, exist_ok=True)
 
-            # epoch-level summary to wandb
-            if wandb_run is not None:
-                wandb.log({"ckpt/epoch": ep, "ckpt/path": ckpt_path}, step=global_step)
+                # Save LoRA weights & config (creates adapter_config.json + adapter_model.safetensors)
+                model.backbone.save_pretrained(adapter_dir)
 
-            # optional best-by-last-epoch loss (crude but simple)
-            if args.save_best and parts["L_total"] < best:
-                best = parts["L_total"]
-                best_path = os.path.join(args.save_dir, "best.pt")
-                torch.save({"model": model.state_dict(), "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, best_path)
-                print(f"[best] {best_path}  L_total={best:.4f}")
+                # Add a tiny meta file with run-specific info (handy when resuming)
+                try:
+                    meta = {
+                        "epoch": ep,
+                        "global_step": global_step,
+                        "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                    }
+                    with open(os.path.join(adapter_dir, "meta.json"), "w") as f:
+                        json.dump(meta, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    print(f"[save:lora] warning: failed to write meta.json: {e}")
+
+                print(f"[save:lora] {adapter_dir}")
                 if wandb_run is not None:
-                    wandb.log({"ckpt/best_L_total": best}, step=global_step)
+                    wandb.log({"ckpt/adapter_epoch": ep, "ckpt/adapter_path": adapter_dir}, step=global_step)
+
+                # ---- optional best-by-last-epoch loss (same rule you had) ----
+                if args.save_best and parts["L_total"] < best:
+                    best = parts["L_total"]
+                    best_dir = os.path.join(args.save_dir, "best_lora")
+                    os.makedirs(best_dir, exist_ok=True)
+                    model.backbone.save_pretrained(best_dir)
+                    try:
+                        with open(os.path.join(best_dir, "meta.json"), "w") as f:
+                            json.dump({"best_L_total": best, "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, f, ensure_ascii=False, indent=2)
+                    except Exception as e:
+                        print(f"[best:lora] warning: failed to write meta.json: {e}")
+                    print(f"[best:lora] {best_dir}  L_total={best:.4f}")
+                    if wandb_run is not None:
+                        wandb.log({"ckpt/best_L_total": best, "ckpt/best_adapter_path": best_dir}, step=global_step)
+
+            else:
+                # Full model checkpoint (non-LoRA)
+                ckpt_path = os.path.join(args.save_dir, f"epoch{ep}.pt")
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                        "epoch": ep,
+                        "global_step": global_step,
+                    },
+                    ckpt_path,
+                )
+                print(f"[save] {ckpt_path}")
+                if wandb_run is not None:
+                    wandb.log({"ckpt/epoch": ep, "ckpt/path": ckpt_path}, step=global_step)
+
+                # ---- optional best-by-last-epoch loss (crude but simple) ----
+                if args.save_best and parts["L_total"] < best:
+                    best = parts["L_total"]
+                    best_path = os.path.join(args.save_dir, "best.pt")
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                            "epoch": ep,
+                            "global_step": global_step,
+                            "best_L_total": best,
+                        },
+                        best_path,
+                    )
+                    print(f"[best] {best_path}  L_total={best:.4f}")
+                    if wandb_run is not None:
+                        wandb.log({"ckpt/best_L_total": best, "ckpt/best_path": best_path}, step=global_step)
         else:
             print(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
             if wandb_run is not None:
                 wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
+
 
     if wandb_run is not None:
         wandb_run.finish()
