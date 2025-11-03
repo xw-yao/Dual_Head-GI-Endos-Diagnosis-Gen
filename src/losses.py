@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from dataclasses import dataclass
 from typing import Dict
 from .schema import StructSpec
+from utils.schema_utils import make_eos_family_mask
 
 IGNORE_INDEX = -100  # for LM labels
 
@@ -139,16 +140,20 @@ def total_loss(
     lm_logits, labels_text,
     struct_logits, labels_struct,
     eos_logits, labels_eos,
-    spec, W
+    spec, W,
+    eos_keep_families: set[str] | None = None,
 ):
-    # Cast logits to float32 for numerically stable loss under AMP/bf16
-    L_text  = lm_loss(lm_logits.float(), labels_text)
-    L_struct = _bce_logits_safe(struct_logits.float(), labels_struct)
-    L_eos    = _bce_logits_safe(eos_logits.float(), labels_eos)
+    L_text   = lm_loss(lm_logits.float(), labels_text)
+    L_struct = struct_loss(struct_logits.float(), labels_struct, labels_eos, spec)
+
+    if eos_keep_families is not None:
+        m = make_eos_family_mask(spec, eos_keep_families).to(eos_logits.device)         # [num_slots]
+        eos_logits = eos_logits[:, m]                                                   # [B, K]
+        labels_eos = labels_eos[:, m]                                                   # [B, K]
+
+    L_eos = _bce_logits_safe(eos_logits.float(), labels_eos)
 
     loss = W.w_text * L_text + W.w_struct * L_struct + W.w_eos * L_eos
-
-    # Return scalar parts as floats to avoid tensor NaNs polluting running stats
     parts = {
         "L_total": float(loss.detach().cpu()),
         "L_text":  float(L_text.detach().cpu()),
