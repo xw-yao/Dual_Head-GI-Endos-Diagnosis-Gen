@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# run_endo.py
 
 import os, math, json, argparse, random, time, wandb
 from dataclasses import asdict
@@ -15,6 +15,7 @@ from src.datamod import EndoDataset, PAD_IGNORE
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
 from src.losses import total_loss, LossWeights
+from utils.schema_utils import make_eos_family_mask
 
 # -----------------------------
 # Utils
@@ -226,6 +227,9 @@ def main():
 
     W = LossWeights(args.w_text, args.w_struct, args.w_eos)
 
+    eos_mask = make_eos_family_mask(spec, {"segment","lesion_type","actions"})
+    print(f"EOS keep sum = {int(eos_mask.sum().item())} / {len(spec.slots)}")
+
     precision_mode = (
         "fp16" if args.fp16 else
         "bf16" if args.bf16 else
@@ -278,7 +282,11 @@ def main():
             with torch.amp.autocast(device_type="cuda" if torch.cuda.is_available() else "cpu", dtype=autocast_dtype, enabled=use_autocast):
                 lm_logits, struct_logits, eos_logits = model(input_ids=input_ids, attention_mask=attention_mask)
                 loss, parts = total_loss(
-                    lm_logits, labels_text, struct_logits, labels_struct, eos_logits, labels_eos, spec, W
+                    lm_logits, labels_text, 
+                    struct_logits, labels_struct, 
+                    eos_logits, labels_eos, 
+                    spec, W,
+                    eos_keep_families={"segment","lesion_type","actions"},
                 )
                 
                 # ---- non-finite loss guard (every batch) ----
