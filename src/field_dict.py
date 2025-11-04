@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# src/field_dict.py
 
 # ---- Core FIELD_DICT you provided (unchanged) ----
 FIELD_DICT = {
