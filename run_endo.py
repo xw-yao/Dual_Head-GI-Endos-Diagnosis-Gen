@@ -1,12 +1,15 @@
 # run_endo.py
 
 import os, math, json, argparse, random, time, wandb
-from dataclasses import asdict
 import pandas as pd
+import re, unicodedata
+import numpy as np
+from typing import Dict, List, Tuple
+from dataclasses import asdict
 
 import torch
 from torch.utils.data import DataLoader
-from transformers import AutoTokenizer, get_scheduler
+from transformers import AutoTokenizer, get_scheduler, StoppingCriteriaList, GenerationConfig
 from peft import PeftModel, LoraConfig, get_peft_model, TaskType
 
 # local imports (your package)
@@ -15,7 +18,16 @@ from src.datamod import EndoDataset, PAD_IGNORE
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
 from src.losses import total_loss, LossWeights
+from src.field_dict import FIELD_DICT
+from src.metrics import (
+    rouge_l_char_corpus, chrf_corpus, bertscore_f1_corpus,
+    text_score, struct_f1s, struct_score, consistency_macro_f1, endo_score
+)
 from utils.schema_utils import make_eos_family_mask
+from utils.headB_name2idx import headb_names_union
+from utils.alignment_utils import make_alignment
+from utils.slot_extractors import extract_slots_with_pattern_map
+#from utils.stoptag import StopOnTag
 
 # -----------------------------
 # Utils
@@ -137,12 +149,17 @@ def main():
 
     # -------- Tokenizer --------
     tok = AutoTokenizer.from_pretrained(args.base_model, use_fast=True, trust_remote_code=True)
+    
+    # IMPORTANT: decoder-only models prefer left padding for generation
+    tok.padding_side = "left"
     if tok.pad_token is None:
         tok.add_special_tokens({"pad_token": "<|pad|>"})
    
     # Add instruction tags so they tokenize as single tokens
     INSTR_TOKS = ["<INSTR>", "</INSTR>", "<INPUT>", "</INPUT>", "<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]
     tok.add_special_tokens({"additional_special_tokens": sorted(set(INSTR_TOKS + tok.additional_special_tokens))})
+    #add a stopping criterion so decode exits as soon as it’s produced
+    #stops = StoppingCriteriaList([StopOnTag(tok, "</DIAG>")])
 
     # Save tokenizer for later inference / consistency
     if args.save:
@@ -204,6 +221,13 @@ def main():
             ckpt = torch.load(args.resume, map_location="cpu")
             model.load_state_dict(ckpt["model"], strict=False)
             print(f"[resume] loaded weights from {args.resume}")
+    
+    # 3) (Re)apply a clean generation config LAST so warnings go away
+    gc = GenerationConfig.from_model_config(model.backbone.config)
+    gc.do_sample = False
+    gc.pad_token_id = int(tok.pad_token_id)
+    gc.eos_token_id = int(model.backbone.config.eos_token_id or tok.eos_token_id)
+    model.backbone.generation_config = gc
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
@@ -262,7 +286,310 @@ def main():
 
     print(f"[config] save_dir={args.save_dir}, total_steps={total_steps}, fp16={args.fp16}, bf16={args.bf16}")
 
+    # ---- Evaluation  -----------------
+    def _decode_labels_to_text(labels_ids, tokenizer):
+        ids = labels_ids.detach().cpu().clone()
+        ids[ids == PAD_IGNORE] = tokenizer.pad_token_id
+        texts = []
+        for row in ids.tolist():                          # row is List[int]
+            toks = [t for t in row if t != tokenizer.pad_token_id]
+            texts.append(tokenizer.decode(toks, skip_special_tokens=True))
+        return texts
+
+    def _safe_sigmoid_np(x):
+        import numpy as np
+        x = np.clip(x, -60.0, 60.0)
+        return 1.0 / (1.0 + np.exp(-x))
+
+    def _norm(s: str) -> str:
+        s = unicodedata.normalize("NFKC", s or "").strip()
+        s = re.sub(r"\s+", " ", s)
+        s = "".join(ch.lower() if "A" <= ch <= "Z" or "a" <= ch <= "z" else ch for ch in s)
+        return s
+
+    def _uniq(xs):
+        out, seen = [], set()
+        for x in xs:
+            if x and x not in seen:
+                seen.add(x); out.append(x)
+        return out
+
+    def _alias_bucket(canon_name: str, extra: List[str]) -> List[str]:
+        items = [canon_name] + list(extra or [])
+        return _uniq([_norm(x) for x in items if isinstance(x, str)])
+
+    def _safe_list(x): return x if isinstance(x, list) else []
+    def _safe_dict(x): return x if isinstance(x, dict) else {}
+
+    def build_alias_map_endo(FD: Dict, include_families=None) -> Tuple[Dict[int, List[str]], Dict[int, str]]:
+        """
+        include_families: e.g., {"segments","lesion_type","actions"}.
+        Produces:
+        alias_map: {idx: [aliases...]}, index_to_name: {idx: "family:label"}
+        """
+        if include_families is None:
+            include_families = {"segments","orientation","lesion_type","actions","count","size_bucket","classifications"}
+
+        alias_map: Dict[int, List[str]] = {}
+        index_to_name: Dict[int, str] = {}
+        idx = 0
+
+        # segments (EGD + Colonoscopy + segment_aliases)
+        if "segments" in include_families:
+            segs = _safe_dict(FD.get("segments"))
+            seg_aliases = _safe_dict(FD.get("colonoscopy_polyp_specific", {})).get("segment_aliases", {})
+            buckets: Dict[str, List[str]] = {}
+            for exam_type in ["EGD", "Colonoscopy"]:
+                for s in _safe_list(segs.get(exam_type, [])):
+                    buckets.setdefault(s, [])
+            for alias, can in seg_aliases.items():
+                buckets.setdefault(can, []).append(alias)
+            for can in sorted(buckets.keys()):
+                alias_map[idx] = _alias_bucket(can, buckets[can])
+                index_to_name[idx] = f"segment:{can}"
+                idx += 1
+
+        if "lesion_type" in include_families:
+            lt = _safe_dict(FD.get("lesion_type"))
+            lt_canon = _safe_list(lt.get("canon"))
+            lt_alias_map = _safe_dict(lt.get("aliases"))
+            for can in sorted(lt_canon):
+                extras = [a for a, c in lt_alias_map.items() if c == can]
+                alias_map[idx] = _alias_bucket(can, extras)
+                index_to_name[idx] = f"lesion_type:{can}"
+                idx += 1
+
+        if "actions" in include_families:
+            act = _safe_dict(FD.get("actions"))
+            act_canon = _safe_list(act.get("canon"))
+            act_alias_map = _safe_dict(act.get("aliases"))
+            for can in sorted(act_canon):
+                extras = [a for a, c in act_alias_map.items() if c == can]
+                alias_map[idx] = _alias_bucket(can, extras)
+                index_to_name[idx] = f"actions:{can}"
+                idx += 1
+
+        if "orientation" in include_families:
+            ori = _safe_dict(FD.get("orientation"))
+            ori_canon = _safe_list(ori.get("canon"))
+            ori_ali = _safe_dict(ori.get("aliases"))
+            for can in sorted(ori_canon):
+                extras = [a for a, c in ori_ali.items() if c == can]
+                alias_map[idx] = _alias_bucket(can, extras)
+                index_to_name[idx] = f"orientation:{can}"
+                idx += 1
+
+        if "count" in include_families:
+            cnt = _safe_dict(FD.get("count"))
+            for can in sorted(_safe_list(cnt.get("canon"))):
+                alias_map[idx] = _alias_bucket(can, [])
+                index_to_name[idx] = f"count:{can}"
+                idx += 1
+
+        if "size_bucket" in include_families:
+            size = _safe_dict(FD.get("size"))
+            for can in sorted(_safe_list(size.get("buckets"))):
+                alias_map[idx] = _alias_bucket(can, [])
+                index_to_name[idx] = f"size_bucket:{can}"
+                idx += 1
+
+        return alias_map, index_to_name
+
+    def build_pattern_map_from_alias_map(alias_map: Dict[int, List[str]], word_boundaries_for_latin=True):
+        """Compile regexes from aliases; use \\b only for ASCII (never for CJK)."""
+        pat_map: Dict[int, List[re.Pattern]] = {}
+        for i, aliases in alias_map.items():
+            pats, ded = [], {}
+            for a in aliases:
+                if not a: continue
+                ascii_only = all(ord(ch) < 128 for ch in a)
+                rx = (r"\b" + re.escape(a) + r"\b") if (ascii_only and word_boundaries_for_latin) else re.escape(a)
+                try:
+                    p = re.compile(rx)
+                    ded[(p.pattern, p.flags)] = p
+                except re.error:
+                    pass
+            pat_map[i] = list(ded.values())
+        return pat_map
+
+    @torch.no_grad()
+    def evaluate(
+        model,
+        data_loader,
+        tokenizer,
+        FIELD_DICT,
+        *,
+        families = {"segments","lesion_type","actions"},
+        device = "cuda",
+        num_eval_batches = 2,
+        max_new_tokens = 128,
+        bert_lang = "zh",
+        wandb_run = None
+    ):
+        """
+        Light, in-process evaluation that computes:
+        - Text metrics (ROUGE-L char, ChrF, BERTScore-F1) -> TextScore
+        - Structural F1 (macro/micro) on Head-B -> StructScore
+        - A↔B consistency via pattern-map extraction -> ConsistScore
+        - EndoScore as a weighted blend
+        Falls back gracefully if FIELD_DICT is missing (skips consistency).
+        """
+        model.eval()
+
+        # 1) Build Head-B column names and alignment
+        headb_names = headb_names_union(FIELD_DICT) if FIELD_DICT else []
+        if FIELD_DICT:
+            alias_map, index_to_name = build_alias_map_endo(FIELD_DICT, include_families=families)
+            pattern_map = build_pattern_map_from_alias_map(alias_map)
+            E_idx, B_idx, mask, headB_name_to_idx = make_alignment(families, index_to_name, headb_names)
+        else:
+            alias_map, index_to_name, pattern_map = {}, {}, {}
+            E_idx, B_idx = [], []
+
+        # 2) Accumulators
+        preds_text, refs_text = [], []
+        Y_true_struct, Y_pred_struct = [], []
+        Y_from_text_inter, Y_from_headB_inter = [], []
+
+        # 3) Iterate a few batches
+        taken = 0
+        start_loop = time.time()
+        for batch in data_loader:
+            if taken >= num_eval_batches:
+                break
+            taken += 1
+            print(f"[eval] batch {taken}/{num_eval_batches} …", flush=True)
+            
+            try:
+                input_ids      = batch["input_ids"].to(device)
+                attention_mask = batch["attention_mask"].to(device)
+                labels_text    = batch["labels_text"].to(device)
+                labels_struct  = batch["labels_struct"].to(device)  # [B, total_dim]
+
+                # Head-A generation
+                g0 = time.time()
+                gen_out = model.backbone.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask.long(),
+                    max_new_tokens=max_new_tokens,
+                    num_beams=1,
+                    eos_token_id=model.backbone.generation_config.eos_token_id,
+                    pad_token_id=model.backbone.generation_config.pad_token_id,
+                    use_cache=True,
+                    return_dict_in_generate=True,     # <-- add this
+                    output_scores=False,
+                )
+                gen_ids = gen_out.sequences
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                print(f"[eval]   generate() took {time.time()-g0:.2f}s", flush=True)
+                
+                preds_text.extend(tokenizer.batch_decode(gen_ids.detach().cpu().tolist(), skip_special_tokens=True))
+                refs_text.extend(_decode_labels_to_text(labels_text, tokenizer))
+
+                # Head-B forward pass (logits)
+                f0 = time.time()
+                lm_logits, struct_logits, eos_logits = model(input_ids=input_ids, attention_mask=attention_mask)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                logits_np = struct_logits.detach().float().cpu().numpy()
+                labels_np = labels_struct.detach().float().cpu().numpy()
+                print(f"[eval]   forward() took {time.time()-f0:.2f}s", flush=True)
+
+                # Restrict to families for structural F1
+                if len(B_idx) > 0:
+                    Y_true_struct.append(labels_np[:, B_idx])
+                    Y_pred_struct.append(logits_np[:, B_idx])
+                else:
+                    # if no alignment info, evaluate on full vector
+                    Y_true_struct.append(labels_np)
+                    Y_pred_struct.append(logits_np)
+
+                # Build A (from Head-A text) on extractor space and project to B space
+                if FIELD_DICT and len(B_idx) > 0:
+                    texts_batch = preds_text[-input_ids.size(0):]
+                    E = extract_slots_with_pattern_map(texts_batch, len(index_to_name), pattern_map)  # [B, L_E] bool
+                    probs = _safe_sigmoid_np(logits_np)
+                    Bbin  = (probs >= 0.5)
+                    A_inter = np.zeros((E.shape[0], len(headb_names)), dtype=bool)
+                    B_inter = np.zeros((E.shape[0], len(headb_names)), dtype=bool)
+                    A_inter[:, B_idx] = E[:, E_idx]
+                    B_inter[:, B_idx] = Bbin[:, B_idx]
+                    Y_from_text_inter.append(A_inter[:, B_idx])
+                    Y_from_headB_inter.append(B_inter[:, B_idx])
+            
+            except Exception as e:
+                # Skip only this batch; keep eval going
+                print(f"[eval] batch {taken} skipped due to error: {e}", flush=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
+            
+        print(f"[eval] loop total {time.time()-start_loop:.2f}s", flush=True)
+
+        # 4) Concatenate
+        y_true = np.concatenate(Y_true_struct, axis=0) if Y_true_struct else np.zeros((0, 0), dtype=np.float32)
+        y_pred = np.concatenate(Y_pred_struct, axis=0) if Y_pred_struct else np.zeros((0, 0), dtype=np.float32)
+        if Y_from_text_inter and Y_from_headB_inter:
+            yA = np.concatenate(Y_from_text_inter, axis=0)
+            yB = np.concatenate(Y_from_headB_inter, axis=0)
+        else:
+            yA = np.zeros((0, 0), dtype=bool)
+            yB = np.zeros((0, 0), dtype=bool)
+
+        # 5) Compute metrics
+        rougeL = rouge_l_char_corpus(preds_text, refs_text)
+        chrf   = chrf_corpus(preds_text, refs_text)
+        bertF = 0.0
+        # bertF  = bertscore_f1_corpus(preds_text, refs_text, lang=bert_lang, device=device if "cuda" in str(device) else None)
+        A_text = text_score(bertF, rougeL, chrf, w=(0.5, 0.3, 0.2))
+
+        if y_true.size > 0:
+            s = struct_f1s(y_true, y_pred, threshold=0.5, is_logits=True)
+            B_struct = struct_score(s["f1_macro"], s["f1_micro"], alpha=0.7)
+        else:
+            s = {"f1_macro": 0.0, "f1_micro": 0.0}
+            B_struct = 0.0
+
+        if yA.size > 0 and yB.size > 0 and yA.shape == yB.shape:
+            AB_consist = consistency_macro_f1(yA, yB)
+        else:
+            AB_consist = 0.0
+
+        final_endo = endo_score(A_text, B_struct, AB_consist, weights={"A":0.4,"B":0.4,"AB":0.2})
+
+        # 6) Print + wandb
+        print("\n=== Eval (mini) ===")
+        print(f"Samples: {len(preds_text)}")
+        print(f"Text → ROUGE-L={rougeL:.4f}  ChrF={chrf:.4f}  BERT-F1={bertF:.4f}  TextScore={A_text:.4f}")
+        print(f"Struct → macroF1={s['f1_macro']:.4f}  microF1={s['f1_micro']:.4f}  StructScore={B_struct:.4f}")
+        print(f"A↔B   → ConsistScore={AB_consist:.4f}")
+        print(f"EndoScore={final_endo:.4f}")
+
+        if wandb_run is not None:
+            wandb_run.log({
+                "eval/samples": len(preds_text),
+                "eval/rougeL": rougeL,
+                "eval/chrf": chrf,
+                "eval/bertF1": bertF,
+                "eval/TextScore": A_text,
+                "eval/struct_macroF1": s["f1_macro"],
+                "eval/struct_microF1": s["f1_micro"],
+                "eval/StructScore": B_struct,
+                "eval/ConsistScore": AB_consist,
+                "eval/EndoScore": final_endo,
+            })
+
+        return {
+            "TextScore": A_text, "StructScore": B_struct, "ConsistScore": AB_consist, "EndoScore": final_endo,
+            "rougeL": rougeL, "chrf": chrf, "bertF1": bertF,
+            "struct_f1_macro": s["f1_macro"], "struct_f1_micro": s["f1_micro"],
+            "E_idx": E_idx if FIELD_DICT else [], "B_idx": B_idx if FIELD_DICT else [],
+            "headb_names": headb_names, "index_to_name": index_to_name
+        }
+
     # -------- Train Loop --------
+    print("\nTrain start......\n")
     best = float("inf")
     global_step = 0
     did_shape_assert = False
@@ -410,8 +737,9 @@ def main():
                     wandb.log(log_dict, step=global_step)
 
                 for k in running.keys():
-                    running[k] = 0.0
+                    running[k] = 0.0 
 
+        print("\Done train!\n")
         # save epoch ckpt
         if args.save:
             if args.lora:
@@ -490,8 +818,35 @@ def main():
             print(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
             if wandb_run is not None:
                 wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
+    
+    # -----Eval loop -------------
+    print("\nEvaluation start......\n")
 
+    print("[genconf] eos:", model.backbone.generation_config.eos_token_id, type(model.backbone.generation_config.eos_token_id))
+    print("[genconf] pad:", model.backbone.generation_config.pad_token_id, type(model.backbone.generation_config.pad_token_id))
+    print("[config ] eos:", model.backbone.config.eos_token_id, type(model.backbone.config.eos_token_id))
+    print("[tok    ] eos:", tok.eos_token_id, type(tok.eos_token_id), " pad:", tok.pad_token_id, type(tok.pad_token_id))
 
+    try:
+        # If you later add a real val loader, bind it to `val_loader` before this point.
+        data_loader_for_eval = dl
+        eval_res = evaluate(
+            model=model,
+            data_loader=data_loader_for_eval,
+            tokenizer=tok,
+            FIELD_DICT=FIELD_DICT,
+            families={"segments","lesion_type","actions"},
+            device=("cuda" if torch.cuda.is_available() else "cpu"),
+            num_eval_batches=args.batch_size,
+            max_new_tokens=args.max_target,
+            bert_lang="zh",
+            wandb_run=wandb_run
+        )
+    except Exception as e:
+        print(f"[eval] skipped due to error: {e}")
+    
+    print("\nDone evaluation!\n")
+    
     if wandb_run is not None:
         wandb_run.finish()
 
