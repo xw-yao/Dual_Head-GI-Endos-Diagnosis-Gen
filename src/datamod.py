@@ -1,6 +1,7 @@
 # src/datamod.py
 
 import json, torch
+import re, unicodedata
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 from typing import Dict, Any, Optional, List
@@ -45,6 +46,17 @@ def _union_classes(slot: str) -> List[str]:
         u.update(classes_for_slot(slot, ex))
     return sorted(u)
 
+_DIAG_PAT = re.compile(r"(?:【诊断】|诊断[:：])\s*(.*?)\s*(?:【建议】|建议[:：]|$)", re.S)
+_ADV_PAT  = re.compile(r"(?:【建议】|建议[:：])\s*(.*)$", re.S)
+
+def split_diag_adv(mixed: str) -> tuple[str, str]:
+    s = (mixed or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    d = (_DIAG_PAT.search(s).group(1).strip() if _DIAG_PAT.search(s) else "")
+    a = (_ADV_PAT.search(s).group(1).strip()  if _ADV_PAT.search(s)  else "")
+    if not d: d = "无"
+    if not a: a = "无"
+    return d, a
+
 # ---------------- dataset ----------------
 class EndoDataset(Dataset):
     """
@@ -68,16 +80,14 @@ class EndoDataset(Dataset):
         self.use_instruct = use_instruct
         self._unified = ("ALL" in struct_specs) and (len(struct_specs) == 1)
         # print(f"[EndoDataset] unified={self._unified}  available_specs={list(self.struct_specs.keys())}")
+    
+        # Ensure tokenizer has pad token and left padding
+        if self.tok.pad_token_id is None:
+            self.tok.add_special_tokens({"pad_token": "<|pad|>"})
+        self.tok.padding_side = "left"
 
     def __len__(self) -> int:
         return len(self.rows)
-
-    def _norm_exam(self, ex) -> str:
-        # converts exam_type_id to "EGD" / "Colonoscopy"
-        if isinstance(ex, str):
-            return ex.strip()
-        from .field_dict import ALLOWED_EXAM_TYPES
-        return ALLOWED_EXAM_TYPES[int(ex)]
 
     @staticmethod
     def _format_headA_prompt(obs: str, diag: str, adv: str) -> tuple[str, str]:
@@ -88,9 +98,25 @@ class EndoDataset(Dataset):
         - adv: 建议文本
         Returns: (prompt_input, target_output)
         """
+        def _clean(x: str) -> str:
+            x = (x or "").strip()
+            x = unicodedata.normalize("NFKC", x)
+            # remove common wrappers / duplicates
+            x = re.sub(r"^【?诊断】?[:：]\s*", "", x)
+            x = re.sub(r"^Diagnosis[:：]?\s*", "", x, flags=re.I)
+            x = re.sub(r"^【?建议】?[:：]\s*", "", x)
+            x = re.sub(r"^Advice[:：]?\s*", "", x, flags=re.I)
+            # collapse whitespace
+            x = re.sub(r"\s+", " ", x).strip()
+            return x or "无"  # fallback so tags are never empty
+
+        diag = _clean(diag)
+        adv  = _clean(adv)
+
         instr = "<INSTR>请根据以下“镜下所见”生成【诊断】和【建议】。</INSTR>"
         inp   = f"<INPUT>\n{obs}\n</INPUT>"
         tgt   = f"<DIAG>{diag}</DIAG> <ADV>{adv}</ADV>"
+
         return f"{instr}\n\n{inp}", tgt
 
     def _spec_for_exam(self, exam_type: Optional[str]) -> StructSpec:
@@ -108,40 +134,59 @@ class EndoDataset(Dataset):
         r = self.rows[idx]
         raw_obs = str(r["镜下所见"]).strip()
 
-        # Target fields (prefer split columns; fallback to combined)
-        diag_txt = str(r.get("诊断", r.get("诊断/建议", ""))).strip()
-        adv_txt  = str(r.get("建议", "")).strip()
-        if not diag_txt and "诊断/建议" in r:
-            diag_txt = str(r["诊断/建议"]).strip()
+        # Split combined field into DIAG/ADV
+        mixed = r.get("诊断/建议", "")
+        diag_txt, adv_txt = split_diag_adv(mixed)
 
-        # Build Head-A text (plain vs instruction)
+        # Build prompt/target
         if self.use_instruct:
             inp_text, tgt_text = self._format_headA_prompt(raw_obs, diag_txt, adv_txt)
         else:
-            combined = r.get("诊断/建议", None)
-            tgt_text = str(combined if combined is not None else f"{diag_txt} {adv_txt}".strip()).strip()
             inp_text = raw_obs
+            tgt_text = f"<DIAG>{diag_txt}</DIAG> <ADV>{adv_txt}</ADV>"
 
-        # Tokenize
-        enc = self.tok(inp_text, max_length=self.max_input, truncation=True, padding="max_length", return_tensors="pt")
-        dec = self.tok(tgt_text, max_length=self.max_target, truncation=True, padding="max_length", return_tensors="pt")
+        # Tokenize (no padding)
+        enc_inp = self.tok(inp_text, add_special_tokens=False, truncation=True, max_length=self.max_input)
+        enc_tgt = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)
+        inp_ids, tgt_ids = enc_inp["input_ids"], enc_tgt["input_ids"]
 
-        labels_text = dec["input_ids"].squeeze(0)
-        labels_text[dec["attention_mask"].squeeze(0) == 0] = PAD_IGNORE
+        # Concatenate with cap: keep prompt intact; trim target
+        max_len = self.max_input + self.max_target
+        if len(inp_ids) >= max_len:
+            kept_inp = inp_ids[-max_len:]
+            kept_tgt = []
+        else:
+            room = max_len - len(inp_ids)
+            kept_inp = inp_ids
+            kept_tgt = tgt_ids[:room]
 
-        input_ids      = enc["input_ids"].squeeze(0)
-        attention_mask = enc["attention_mask"].squeeze(0)
+        full_ids = kept_inp + kept_tgt
 
-        # ----- exam & spec selection -----
+        # Labels: ignore prompt, supervise target
+        labels_text = [PAD_IGNORE] * len(full_ids)
+        start_t = len(kept_inp)
+        for i in range(start_t, len(full_ids)):
+            labels_text[i] = full_ids[i]
+
+        # LEFT pad to fixed length
+        pad_id = self.tok.pad_token_id
+        need = max_len - len(full_ids)
+        if need > 0:
+            full_ids     = [pad_id] * need + full_ids
+            labels_text  = [PAD_IGNORE] * need + labels_text
+        attention_mask = [0] * need + [1] * (max_len - need)
+
+        input_ids      = torch.tensor(full_ids, dtype=torch.long)
+        attention_mask = torch.tensor(attention_mask, dtype=torch.long)
+        labels_text    = torch.tensor(labels_text, dtype=torch.long)
+
+        # Exam/spec selection
         exam_raw  = r["exam_type_id"]
-        exam_norm = self._norm_exam(exam_raw)               # "EGD"/"Colonoscopy"
-        spec_key  = "ALL" if self._unified else exam_norm   # which spec dict to use
+        exam_norm = _norm_exam(exam_raw)
+        spec_key  = "ALL" if self._unified else exam_norm
         spec      = self._spec_for_exam(spec_key)
-
-        # For packing labels: pass "ALL" when unified so indices match unioned classes
         exam_for_pack = "ALL" if self._unified else exam_norm
 
-        # Structured labels
         labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_for_pack)
         labels_eos    = make_eos_targets(r["headB_labels"], spec)
 
@@ -150,8 +195,10 @@ class EndoDataset(Dataset):
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels_text": labels_text,
-            "labels_struct": labels_struct,   # [spec.total_dim], float
-            "labels_eos": labels_eos          # [len(spec.slots)], float {0,1}
+            "labels_struct": labels_struct,
+            "labels_eos": labels_eos,
+            "input_len": len(kept_inp),
+            "target_len": len(kept_tgt),
         }
 
 # ---------------- label packing ----------------
