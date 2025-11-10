@@ -11,6 +11,9 @@ def collate_fn(batch):
     labels_struct  = torch.stack([b["labels_struct"] for b in batch], dim=0)
     labels_eos     = torch.stack([b["labels_eos"] for b in batch], dim=0)
     exam_types     = [b["exam_type"] for b in batch]
+    
+    input_len = torch.tensor([int(b.get("input_len", 0)) for b in batch], dtype=torch.long)
+
     return {
         "exam_types": exam_types,
         "input_ids": input_ids,
@@ -18,6 +21,7 @@ def collate_fn(batch):
         "labels_text": labels_text,
         "labels_struct": labels_struct,
         "labels_eos": labels_eos,
+        "input_len": input_len,
     }
 
 def make_dataloader(dataset, batch_size=4, shuffle=True, num_workers=0):
