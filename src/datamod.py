@@ -113,9 +113,9 @@ class EndoDataset(Dataset):
         diag = _clean(diag)
         adv  = _clean(adv)
 
-        instr = "<INSTR>请根据以下“镜下所见”生成【诊断】和【建议】。</INSTR>"
+        instr = "<INSTR>请根据以下“镜下所见”生成 诊断： 和 建议：</INSTR>"
         inp   = f"<INPUT>\n{obs}\n</INPUT>"
-        tgt   = f"<DIAG>{diag}</DIAG> <ADV>{adv}</ADV>"
+        tgt   = f"<DIAG>诊断：{diag}</DIAG> <ADV>建议：{adv}</ADV>"
 
         return f"{instr}\n\n{inp}", tgt
 
@@ -143,7 +143,7 @@ class EndoDataset(Dataset):
             inp_text, tgt_text = self._format_headA_prompt(raw_obs, diag_txt, adv_txt)
         else:
             inp_text = raw_obs
-            tgt_text = f"<DIAG>{diag_txt}</DIAG> <ADV>{adv_txt}</ADV>"
+            tgt_text = f"<DIAG>诊断：{diag_txt}</DIAG> <ADV>建议：{adv_txt}</ADV>"
 
         # Tokenize (no padding)
         enc_inp = self.tok(inp_text, add_special_tokens=False, truncation=True, max_length=self.max_input)
