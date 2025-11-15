@@ -1,5 +1,5 @@
 CUDA_VISIBLE_DEVICES=7 python ../run_endo.py \
-  --csv_path ../dataset/EGD_Colonoscopy_preprocessed.csv \
+  --csv_path ../dataset/dataset_preprocessed.csv \
   --base_model Qwen/Qwen3-0.6B \
   --exam_type both --unified_spec \
   --lora \

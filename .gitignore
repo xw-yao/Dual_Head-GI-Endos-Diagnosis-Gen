@@ -1,4 +1,4 @@
 .vscode/
 __pycache__/
-dataset/EGD_Colonoscopy_preprocessed.csv
+dataset/dataset_preprocessed.csv
 bash_scripts/debug.sh
