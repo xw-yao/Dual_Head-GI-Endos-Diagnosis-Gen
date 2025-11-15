@@ -1,6 +1,6 @@
 # src/field_dict.py
 
-# ---- Core FIELD_DICT you provided (unchanged) ----
+# ---- Core FIELD_DICT ----
 FIELD_DICT = {
     # ===== Global / Core =====
     "exam_type": {
