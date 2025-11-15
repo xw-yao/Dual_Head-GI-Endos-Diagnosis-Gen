@@ -1,12 +1,20 @@
 # utils/stoptag.py
 
-import torch
 from transformers import StoppingCriteria
 
-class StopOnTag(StoppingCriteria):
-    def __init__(self, tokenizer, tag="</DIAG>"):
-        self.ids = tokenizer(tag, add_special_tokens=False, return_tensors="pt")["input_ids"][0]
+class StopOnAnySequence(StoppingCriteria):
+    def __init__(self, stop_seqs_ids):
+        # list of lists of ints
+        self.stop = [tuple(s) for s in stop_seqs_ids]
+        # sort by length desc so longer wins if overlapping
+        self.stop.sort(key=len, reverse=True)
+
     def __call__(self, input_ids, scores, **kwargs):
-        # stop if the last len(self.ids) tokens match the tag
-        window = input_ids[0, -len(self.ids):]
-        return torch.equal(window, self.ids.to(input_ids.device))
+        # input_ids: [B, T]
+        for row in input_ids:
+            t = row.tolist()
+            for seq in self.stop:
+                L = len(seq)
+                if L <= len(t) and tuple(t[-L:]) == seq:
+                    return True
+        return False
