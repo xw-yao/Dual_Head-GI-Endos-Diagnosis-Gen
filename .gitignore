@@ -1,7 +1,7 @@
 .vscode/
 __pycache__/
-bash_scripts/debug.sh
 dataset/endo.csv
 dataset/endo.eval.csv
 dataset/endo.test.csv
 dataset/endo.train.csv
+bash_scripts/debug.sh
