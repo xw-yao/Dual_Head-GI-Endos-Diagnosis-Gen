@@ -76,7 +76,7 @@ def parse_args():
     ap.add_argument("--bf16", action="store_true")
     
     # eval
-    ap.add_argument("--num_eval_batches", type=int, default=2,
+    ap.add_argument("--num_eval_batches", type=int, default=0,
                     help="Number of batches to use for mini in-process eval")
 
     # losses
@@ -173,11 +173,42 @@ def main():
     INSTR_TOKS = ["<INSTR>", "</INSTR>", "<INPUT>", "</INPUT>", "<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]
     tok.add_special_tokens({"additional_special_tokens": sorted(set(INSTR_TOKS + tok.additional_special_tokens))})
 
-    # -------- Data --------
-    rows = load_rows(args.csv_path)
-    rows = filter_rows(rows, args.exam_type)
+    # -------- Data path resolution: train + eval splits --------
+    # Expect that args.csv_path points to the *base* file, e.g. `endo.csv`,
+    # and that the following exist next to it:
+    #   <base>.train.csv
+    #   <base>.eval.csv
+    base_csv = os.path.abspath(args.csv_path)
+    root, ext = os.path.splitext(base_csv)
+
+    train_csv = f"{root}.train.csv"
+    eval_csv  = f"{root}.eval.csv"
+
+    if not os.path.exists(train_csv):
+        raise FileNotFoundError(
+            f"Train split not found: {train_csv}\n"
+            f"Expected because base csv_path was: {base_csv}"
+        )
+    if not os.path.exists(eval_csv):
+        raise FileNotFoundError(
+            f"Eval split not found: {eval_csv}\n"
+            f"Expected because base csv_path was: {base_csv}"
+        )
+
+    log.info(f"[data] train_csv={train_csv}")
+    log.info(f"[data] eval_csv={eval_csv}")
+
+    # -------- Data load & filter --------
+    train_rows = load_rows(train_csv)
+    eval_rows  = load_rows(eval_csv)
+
+    train_rows = filter_rows(train_rows, args.exam_type)
+    eval_rows  = filter_rows(eval_rows,  args.exam_type)
+
     if args.overfit_small > 0:
-        rows = rows[:args.overfit_small]
+        train_rows = train_rows[:args.overfit_small]
+        # usually we *don't* truncate eval, keep full eval set
+        log.info(f"[overfit_small] using first {len(train_rows)} train rows")
 
     # schema/spec
     if args.unified_spec:
@@ -193,24 +224,50 @@ def main():
     log.info(f"[spec] kind={'ALL' if args.unified_spec else args.exam_type}  "
         f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
 
-    ds = EndoDataset(rows, tok, specs, max_input=args.max_input, max_target=args.max_target, use_instruct=args.prompt)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_fn)
+    # -------- Datasets & Dataloaders --------
+    ds_train = EndoDataset(
+        train_rows, tok, specs,
+        max_input=args.max_input,
+        max_target=args.max_target,
+        use_instruct=args.prompt,
+    )
+    ds_eval = EndoDataset(
+        eval_rows, tok, specs,
+        max_input=args.max_input,
+        max_target=args.max_target,
+        use_instruct=args.prompt,
+    )
+
+    dl_train = DataLoader(
+        ds_train,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+        collate_fn=collate_fn,
+    )
+    dl_eval = DataLoader(
+        ds_eval,
+        batch_size=args.batch_size,
+        shuffle=False,   # no need to shuffle eval
+        num_workers=0,
+        collate_fn=collate_fn,
+    )
 
     # ---- Tokenizer & data roundtrip sanity checks ----
-    assert len(ds) > 0, "Empty dataset after filtering?"
+    assert len(ds_train) > 0, "Empty train dataset after filtering?"
 
     # 0) Special tokens exist (so skip_special_tokens=True will drop tags, not content)
     for t in ["<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]:
         assert t in tok.get_added_vocab(), f"Missing special token in tokenizer: {t}"
 
     # 1) CSV gold field should roundtrip exactly (no tags here)
-    sample_ref = str(ds.rows[0]["诊断/建议"]).strip()
+    sample_ref = str(ds_train.rows[0]["诊断/建议"]).strip()
     ids = tok.encode(sample_ref, add_special_tokens=False)
     decoded = tok.decode(ids, skip_special_tokens=False)
     assert decoded == sample_ref, f"Tokenizer roundtrip failed!\nREF: {sample_ref}\nDEC: {decoded}"
 
     # 2) Dataset target should decode to colon-style (tags removed by skip_special_tokens=True)
-    ex = ds[0]  # uses EndoDataset.__getitem__
+    ex = ds_train[0]  # uses EndoDataset.__getitem__
     labels_ids = ex["labels_text"].clone()
     labels_ids[labels_ids == PAD_IGNORE] = tok.pad_token_id  # unmask LM pads for decoding
     # keep only non-pad tokens (left-padded batch)
@@ -291,7 +348,7 @@ def main():
     # -------- Optimizer / Scheduler --------
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    steps_per_epoch = max(1, math.ceil(len(ds) / args.batch_size))
+    steps_per_epoch = max(1, math.ceil(len(ds_train) / args.batch_size))
     total_steps = args.epochs * steps_per_epoch // max(1, args.accum_steps)
 
     sched = get_scheduler(
@@ -329,7 +386,7 @@ def main():
     wandb_run = init_wandb(args, cfg_to_save)
     if wandb_run is not None:
         wandb.config.update({"vocab_size": len(tok), 
-                             "num_samples": len(ds),
+                             "num_samples": len(ds_train),
                              "spec/mode": "ALL" if args.unified_spec else args.exam_type,
                              "spec/total_dim": spec.total_dim,
                              "spec/segment_span": (
@@ -1025,8 +1082,8 @@ def main():
 
         # tqdm over training batches for this epoch
         pbar = tqdm(
-            dl,
-            total=len(dl),
+            dl_train,
+            total=len(dl_train),
             desc=f"Train ep{ep}",
             dynamic_ncols=True,
             leave=True,
@@ -1278,7 +1335,7 @@ def main():
 
     try:
         # If you later add a real val loader, bind it to `val_loader` before this point.
-        data_loader_for_eval = dl
+        data_loader_for_eval = dl_eval
         eval_batches = args.num_eval_batches
         if eval_batches <= 0:
             eval_batches = len(data_loader_for_eval)
