@@ -47,6 +47,15 @@ def set_seed(seed: int):
 def parse_args():
     ap = argparse.ArgumentParser()
 
+    # mode
+    ap.add_argument(
+        "--mode",
+        type=str,
+        default="train",
+        choices=["train", "test"],
+        help="train: train+eval on train/eval splits; test: test-only eval on <csv_path>.test.csv and export preds.",
+    )
+
     # data / model
     ap.add_argument("--csv_path", type=str, required=True)
     ap.add_argument("--base_model", type=str, required=True, help="e.g., Qwen/Qwen3-0.6B")
@@ -63,9 +72,11 @@ def parse_args():
     ap.add_argument("--lora_alpha", type=int, default=16)
     ap.add_argument("--lora_dropout", type=float, default=0.05)
 
-    # train
+    # Hyper-params
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch_size", type=int, default=2)
+    ap.add_argument("--num_eval_batches", type=int, default=0,
+                    help="Number of batches to use for mini in-process eval")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--warmup_steps", type=int, default=100)
@@ -74,10 +85,6 @@ def parse_args():
     ap.add_argument("--accum_steps", type=int, default=1, help="gradient accumulation steps")
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--bf16", action="store_true")
-    
-    # eval
-    ap.add_argument("--num_eval_batches", type=int, default=0,
-                    help="Number of batches to use for mini in-process eval")
 
     # losses
     ap.add_argument("--w_text", type=float, default=1.0)
@@ -92,6 +99,12 @@ def parse_args():
     ap.add_argument("--save_best", action="store_true")
     ap.add_argument("--resume", type=str, default="", help="path to *.pt to resume model weights")
     ap.add_argument("--overfit_small", type=int, default=0, help="if >0, train on just N samples to sanity-check")
+    ap.add_argument(
+        "--test_output",
+        type=str,
+        default="test_predictions.csv",
+        help="Path to save test predictions CSV when test mode is set.",
+    )
 
     # wandb
     ap.add_argument("--wandb_project", type=str, default="endo-report-gen")
@@ -161,6 +174,13 @@ def main():
     )
     log = logging.getLogger(__name__)
 
+    # ---- Sanity: test mode must load a checkpoint / adapter ----
+    if args.mode == "test" and not args.resume:
+        raise ValueError(
+            "In test mode you must pass --resume pointing to a trained checkpoint "
+            "(for full model .pt) or a LoRA adapter directory (with --lora)."
+        )
+
     set_seed(args.seed)
     log.info(f"[config] Checkpoint saving: {args.save}")
     if args.save:
@@ -176,39 +196,55 @@ def main():
     # -------- Data path resolution: train + eval splits --------
     # Expect that args.csv_path points to the *base* file, e.g. `endo.csv`,
     # and that the following exist next to it:
-    #   <base>.train.csv
-    #   <base>.eval.csv
+    #   <base>.train.csv, <base>.eval.csv,  <base>.test.csv
     base_csv = os.path.abspath(args.csv_path)
     root, ext = os.path.splitext(base_csv)
 
     train_csv = f"{root}.train.csv"
     eval_csv  = f"{root}.eval.csv"
+    test_csv  = f"{root}.test.csv"
 
-    if not os.path.exists(train_csv):
-        raise FileNotFoundError(
-            f"Train split not found: {train_csv}\n"
-            f"Expected because base csv_path was: {base_csv}"
-        )
-    if not os.path.exists(eval_csv):
-        raise FileNotFoundError(
-            f"Eval split not found: {eval_csv}\n"
-            f"Expected because base csv_path was: {base_csv}"
-        )
+    if args.mode == "train":
+        # --- Normal train+eval mode ---
+        if not os.path.exists(train_csv):
+            raise FileNotFoundError(
+                f"Train split not found: {train_csv}\n"
+                f"Expected because base csv_path was: {base_csv}"
+            )
+        if not os.path.exists(eval_csv):
+            raise FileNotFoundError(
+                f"Eval split not found: {eval_csv}\n"
+                f"Expected because base csv_path was: {base_csv}"
+            )
 
-    log.info(f"[data] train_csv={train_csv}")
-    log.info(f"[data] eval_csv={eval_csv}")
+        log.info(f"[data] train_csv={train_csv}")
+        log.info(f"[data] eval_csv={eval_csv}")
 
-    # -------- Data load & filter --------
-    train_rows = load_rows(train_csv)
-    eval_rows  = load_rows(eval_csv)
+        train_rows = load_rows(train_csv)
+        eval_rows  = load_rows(eval_csv)
 
-    train_rows = filter_rows(train_rows, args.exam_type)
-    eval_rows  = filter_rows(eval_rows,  args.exam_type)
+        train_rows = filter_rows(train_rows, args.exam_type)
+        eval_rows  = filter_rows(eval_rows,  args.exam_type)
 
-    if args.overfit_small > 0:
-        train_rows = train_rows[:args.overfit_small]
-        # usually we *don't* truncate eval, keep full eval set
-        log.info(f"[overfit_small] using first {len(train_rows)} train rows")
+        if args.overfit_small > 0:
+            train_rows = train_rows[:args.overfit_small]
+            # usually we *don't* truncate eval, keep full eval set
+            log.info(f"[overfit_small] using first {len(train_rows)} train rows")
+    else:
+        # --- Test-only mode: only require test split ---
+        if not os.path.exists(test_csv):
+            raise FileNotFoundError(
+                f"Test split not found: {test_csv}\n"
+                f"Expected because base csv_path was: {base_csv}"
+            )
+        log.info(f"[data] test_csv={test_csv}")
+
+        test_rows = load_rows(test_csv)
+        test_rows = filter_rows(test_rows, args.exam_type)
+
+        if args.overfit_small > 0:
+            test_rows = test_rows[:args.overfit_small]
+            log.info(f"[overfit_small] using first {len(test_rows)} test rows")       
 
     # schema/spec
     if args.unified_spec:
@@ -225,36 +261,55 @@ def main():
         f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
 
     # -------- Datasets & Dataloaders --------
-    ds_train = EndoDataset(
-        train_rows, tok, specs,
-        max_input=args.max_input,
-        max_target=args.max_target,
-        use_instruct=args.prompt,
-    )
-    ds_eval = EndoDataset(
-        eval_rows, tok, specs,
-        max_input=args.max_input,
-        max_target=args.max_target,
-        use_instruct=args.prompt,
-    )
+    # -------- Train + Eval Datasets & Loaders --------
+    if args.mode == 'train':
+        ds_train = EndoDataset(
+            train_rows, tok, specs,
+            max_input=args.max_input,
+            max_target=args.max_target,
+            use_instruct=args.prompt,
+        )
+        ds_eval = EndoDataset(
+            eval_rows, tok, specs,
+            max_input=args.max_input,
+            max_target=args.max_target,
+            use_instruct=args.prompt,
+        )
 
-    dl_train = DataLoader(
-        ds_train,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=0,
-        collate_fn=collate_fn,
-    )
-    dl_eval = DataLoader(
-        ds_eval,
-        batch_size=args.batch_size,
-        shuffle=False,   # no need to shuffle eval
-        num_workers=0,
-        collate_fn=collate_fn,
-    )
+        dl_train = DataLoader(
+            ds_train,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=0,
+            collate_fn=collate_fn,
+        )
+        dl_eval = DataLoader(
+            ds_eval,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn,
+        )
+        ds_for_checks = ds_train
+    else:
+        # -------- Test Dataset & Loader --------
+        ds_test = EndoDataset(
+            test_rows, tok, specs,
+            max_input=args.max_input,
+            max_target=args.max_target,
+            use_instruct=args.prompt,
+        )
+        dl_test = DataLoader(
+            ds_test,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn,
+        )
+        ds_for_checks = ds_test
 
     # ---- Tokenizer & data roundtrip sanity checks ----
-    assert len(ds_train) > 0, "Empty train dataset after filtering?"
+    assert len(ds_for_checks) > 0, "Empty train dataset after filtering?"
 
     # 0) Special tokens exist (so skip_special_tokens=True will drop tags, not content)
     for t in ["<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]:
@@ -344,60 +399,6 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
-
-    # -------- Optimizer / Scheduler --------
-    optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-
-    steps_per_epoch = max(1, math.ceil(len(ds_train) / args.batch_size))
-    total_steps = args.epochs * steps_per_epoch // max(1, args.accum_steps)
-
-    sched = get_scheduler(
-        name=args.scheduler,
-        optimizer=optim,
-        num_warmup_steps=args.warmup_steps,
-        num_training_steps=total_steps,
-    )
-
-    use_autocast = args.fp16 or args.bf16
-    autocast_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else None)
-    scaler = torch.amp.GradScaler(enabled=args.fp16 and torch.cuda.is_available())
-
-    W = LossWeights(args.w_text, args.w_struct, args.w_eos)
-
-    eos_mask = make_eos_family_mask(spec, {"segment","lesion_type","actions"})
-    log.info(f"EOS keep sum = {int(eos_mask.sum().item())} / {len(spec.slots)}")
-
-    precision_mode = (
-        "fp16" if args.fp16 else
-        "bf16" if args.bf16 else
-        "fp32"
-    )
-    log.info(f"[precision] mode={precision_mode}  autocast={use_autocast}  dtype={autocast_dtype}")
-
-    # -------- Save Config & Init W&B --------
-    # Build config in-memory ALWAYS, write to disk ONLY if --save
-    cfg_to_save = {**vars(args), "loss_weights": asdict(W)}
-
-    if args.save:
-        train_cfg_path = os.path.join(args.save_dir, "train_config.json")
-        with open(train_cfg_path, "w") as f:
-            json.dump(cfg_to_save, f, ensure_ascii=False, indent=2)
-
-    wandb_run = init_wandb(args, cfg_to_save)
-    if wandb_run is not None:
-        wandb.config.update({"vocab_size": len(tok), 
-                             "num_samples": len(ds_train),
-                             "spec/mode": "ALL" if args.unified_spec else args.exam_type,
-                             "spec/total_dim": spec.total_dim,
-                             "spec/segment_span": (
-                                    spec.span("segment").start,
-                                    spec.span("segment").stop
-                                ),
-                            }, allow_val_change=True)
-        if args.watch_model:
-            wandb.watch(model, log="gradients", log_freq=max(1, args.log_every), log_graph=False)
-
-    log.info(f"[config] save_dir={args.save_dir}, total_steps={total_steps}, fp16={args.fp16}, bf16={args.bf16}")
 
     # ---- Evaluation  -----------------
     def _slice_prompt(ids_row, mask_row, prompt_len_tokens=None, *, tok=None):
@@ -782,12 +783,12 @@ def main():
                 # --- sanity check: left padding lengths ---
                 in_lens = attention_mask.sum(dim=1)
                 if args.debug and b_idx == 0:
-                    log.debug("[debug] attention_mask.sum(1):", in_lens.tolist())
-                    log.debug("[debug] batch['input_len']:", batch["input_len"].tolist())
+                    log.debug(f"[debug] attention_mask.sum(1): {in_lens.tolist()}")
+                    log.debug(f"[debug] batch['input_len']: {batch['input_len'].tolist()}")
 
                     # Optional: also show target lengths derived from labels
                     tgt_lens = (labels_text != PAD_IGNORE).sum(dim=1)
-                    log.debug("[debug] target_len:", tgt_lens.tolist())
+                    log.debug(f"[debug] target_len: {tgt_lens.tolist()}")
 
                 # Head-A generation
                 # Encode </ADV> once
@@ -873,7 +874,7 @@ def main():
                 if args.debug and b_idx == 0:
                     num_keys = [len(m) for m in src_maps]
                     log.debug(f"[copy-penalty] ngram_keys_per_row={num_keys} (n=3)")
-                    log.debug("[debug] '</ADV>' tokenized to", adv_ids_once)  
+                    log.debug(f"[debug] '</ADV>' tokenized to {adv_ids_once}")  
 
                 logits_processor = LogitsProcessorList([
                     CopyNgramPenalty(src_maps, n=3, penalty=0.8),  
@@ -930,8 +931,8 @@ def main():
 
                 # --- sanity prints ---
                 if args.debug:
-                    log.debug("[debug] prefix_len:", prefix_len, "gen_total:", sequences.size(1))
-                    log.debug("[debug] new_len:", new_lens)
+                    log.debug(f"[debug] prefix_len: {prefix_len} gen_total: {sequences.size(1)}")
+                    log.debug(f"[debug] new_len: {new_lens}")
                 if all(l == 0 for l in new_lens):
                     log.warning("[warn] zero-length generations — check stop condition and prefix slicing")
 
@@ -965,10 +966,10 @@ def main():
                     preds_text.extend(decoded)
 
                     if args.debug:
-                        log.debug("[trimmed0]", decoded[0][:200])
+                        log.debug(f"[trimmed0]: {decoded[0][:200]}")
                         # Optional debug — only print once (batch 0)
                         if b_idx == 0:
-                            log.debug("[debug] refs_text0:", refs_text_batch[0][:120] if refs_raw else "")
+                            log.debug(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
 
                 # Head-B forward pass (logits)
                 lm_logits, struct_logits, eos_logits = model(input_ids=orig_input_ids, attention_mask=orig_attention_mask)
@@ -1065,300 +1066,403 @@ def main():
             "rougeL": rougeL, "chrf": chrf, "bertF1": bertF,
             "struct_f1_macro": s["f1_macro"], "struct_f1_micro": s["f1_micro"],
             "E_idx": E_idx if FIELD_DICT else [], "B_idx": B_idx if FIELD_DICT else [],
-            "headb_names": headb_names, "index_to_name": index_to_name
+            "headb_names": headb_names, "index_to_name": index_to_name,
+            "preds_text": preds_text,"refs_text": refs_text,
         }
+    
+    if args.mode == "train":
+        # -------- Optimizer / Scheduler --------
+        optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    # -------- Train Loop --------
-    log.info("Train start......")
-    best = float("inf")
-    global_step = 0
-    did_shape_assert = False
+        steps_per_epoch = max(1, math.ceil(len(ds_train) / args.batch_size))
+        total_steps = args.epochs * steps_per_epoch // max(1, args.accum_steps)
 
-    for ep in range(1, args.epochs + 1):
-        model.train()
-        running = {"L_total": 0.0, "L_text": 0.0, "L_struct": 0.0, "L_eos": 0.0}
-        accum_count = 0
-        step_start = time.time()
-
-        # tqdm over training batches for this epoch
-        pbar = tqdm(
-            dl_train,
-            total=len(dl_train),
-            desc=f"Train ep{ep}",
-            dynamic_ncols=True,
-            leave=True,
+        sched = get_scheduler(
+            name=args.scheduler,
+            optimizer=optim,
+            num_warmup_steps=args.warmup_steps,
+            num_training_steps=total_steps,
         )
 
-        for step, batch in enumerate(pbar, start=1):
-            input_ids      = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            labels_text    = batch["labels_text"].to(device)
-            labels_struct  = batch["labels_struct"].to(device)
-            labels_eos     = batch["labels_eos"].to(device)
+        use_autocast = args.fp16 or args.bf16
+        autocast_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else None)
+        scaler = torch.amp.GradScaler(enabled=args.fp16 and torch.cuda.is_available())
 
-            with torch.amp.autocast(
-                device_type="cuda" if torch.cuda.is_available() else "cpu",
-                dtype=autocast_dtype,
-                enabled=use_autocast,
-            ):
-                lm_logits, struct_logits, eos_logits = model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask
-                )
-                loss, parts = total_loss(
-                    lm_logits, labels_text,
-                    struct_logits, labels_struct,
-                    eos_logits, labels_eos,
-                    spec, W,
-                    eos_keep_families={"segment","lesion_type","actions"},
-                )
-                
-                # ---- non-finite loss guard (every batch) ----
-                if not torch.isfinite(loss):
-                    log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
-                    optim.zero_grad(set_to_none=True)
-                    continue
+        W = LossWeights(args.w_text, args.w_struct, args.w_eos)
+        # ---- Loss weight sanity guard ----
+        total_w = W.w_text + W.w_struct + W.w_eos
+        if total_w <= 0:
+            raise ValueError(
+                "Invalid loss weights: w_text + w_struct + w_eos = 0. "
+                "At least one of them must be > 0 (e.g., text-only baseline: --w_text=1 --w_struct=0 --w_eos=0)."
+            )
 
-                # Optional visibility into LM targets
-                lm_valid = int((labels_text != PAD_IGNORE).sum().item())
-                if lm_valid == 0:
-                    log.warning(f"[warn] ep{ep} step{step}: zero LM targets in batch; continuing")
-                    # you can choose to continue; lm_loss will return 0.0 now
+        eos_mask = make_eos_family_mask(spec, {"segment","lesion_type","actions"})
+        log.info(f"EOS keep sum = {int(eos_mask.sum().item())} / {len(spec.slots)}")
 
-                # Skip non-finite losses (defensive during debugging)
-                if not torch.isfinite(torch.as_tensor(parts["L_total"])):
-                    log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
-                    optim.zero_grad(set_to_none=True)
-                    continue
+        precision_mode = (
+            "fp16" if args.fp16 else
+            "bf16" if args.bf16 else
+            "fp32"
+        )
+        log.info(f"[precision] mode={precision_mode}  autocast={use_autocast}  dtype={autocast_dtype}")
 
-                # ---- one-time diagnostics & shape sanity ----
-                if not did_shape_assert:
-                    # 1) Check all logits for NaNs / Infs
-                    for nm, t in [
-                        ("lm_logits", lm_logits),
-                        ("struct_logits", struct_logits),
-                        ("eos_logits", eos_logits),
-                    ]:
-                        if not torch.isfinite(t).all():
-                            nf = (~torch.isfinite(t)).sum().item()
-                            log.warning(f"[nan] {nm} has {nf} non-finite values, shape={tuple(t.shape)}")
-                            raise RuntimeError(f"Non-finite {nm}")
+        # -------- Save Config & Init W&B --------
+        # Build config in-memory ALWAYS, write to disk ONLY if --save
+        cfg_to_save = {**vars(args), "loss_weights": asdict(W)}
 
-                    # 2) Check labels for NaNs / Infs
-                    for nm, t in [
-                        ("labels_struct", labels_struct),
-                        ("labels_eos", labels_eos),
-                        ("labels_text", labels_text.float()),
-                    ]:
-                        if not torch.isfinite(t).all():
-                            log.warning(f"[nan] {nm} has non-finite values")
-                            raise RuntimeError(f"Non-finite {nm}")
-
-                    # 3) Shape match once
-                    sdim, edim = struct_logits.shape[-1], eos_logits.shape[-1]
-                    if sdim != spec.total_dim or edim != len(spec.slots):
-                        log.warning(
-                            f"[shape-mismatch] struct_logits={struct_logits.shape}, eos_logits={eos_logits.shape}, "
-                            f"spec.total_dim={spec.total_dim}, num_slots={len(spec.slots)}"
-                        )
-                    assert sdim == spec.total_dim and edim == len(spec.slots)
-                    log.info(f"[shape-ok] struct={sdim}, eos={edim} matched spec.")
-
-                    did_shape_assert = True
-
-            # scale for accumulation
-            loss = loss / max(1, args.accum_steps)
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
-
-            accum_count += 1
-            grad_norm = None  # will log on optimizer step
-            did_step = False
-
-            if accum_count >= args.accum_steps:
-                if args.grad_clip and args.grad_clip > 0:
-                    if scaler.is_enabled():
-                        scaler.unscale_(optim)
-                    # Capture grad norm via clip helper (returns total norm)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()
-                    if wandb_run is not None:
-                        wandb.log({"train/grad_norm": float(grad_norm)}, step=global_step)
-                if scaler.is_enabled():
-                    scaler.step(optim)
-                    scaler.update()
-                else:
-                    optim.step()
-                optim.zero_grad(set_to_none=True)
-                sched.step()
-                accum_count = 0
-                global_step += 1
-                did_step = True
-
-            # running stats (un-averaged over accum)
-            for k in running.keys():
-                running[k] += parts[k]
-
-            # periodic console + wandb logs
-            if (step % args.log_every) == 0:
-                denom = float(args.log_every)
-                dt = time.time() - step_start
-                step_start = time.time()
-                # rough tokens/sec proxy: batch_size * max_input per log window (prefill-heavy)
-                toks = args.batch_size * args.max_input * args.log_every
-                tps = toks / max(dt, 1e-8)
-
-                avg_L_total  = running["L_total"]/denom
-                avg_L_text   = running["L_text"]/denom
-                avg_L_struct = running["L_struct"]/denom
-                avg_L_eos    = running["L_eos"]/denom
-
-                msg = (f"[ep {ep}] step {step:>5}  gs {global_step:>5}  "
-                       f"L_total={avg_L_total:.4f}  "
-                       f"L_text={avg_L_text:.4f}  "
-                       f"L_struct={avg_L_struct:.4f}  "
-                       f"L_eos={avg_L_eos:.4f}  "
-                       f"toks/s~{tps:.1f}")
-                log.info(msg)
-
-                # keep tqdm bar aligned with the same stats
-                pbar.set_postfix({
-                    "L_total": f"{avg_L_total:.3f}",
-                    "L_text":  f"{avg_L_text:.3f}",
-                    "L_struct":f"{avg_L_struct:.3f}",
-                    "L_eos":   f"{avg_L_eos:.3f}",
-                    "toks/s":  f"{tps:.0f}",
-                })
-
-                if wandb_run is not None:
-                    log_dict = {
-                        "train/L_total": avg_L_total,
-                        "train/L_text": avg_L_text,
-                        "train/L_struct": avg_L_struct,
-                        "train/L_eos": avg_L_eos,
-                        "train/tokens_per_s_approx": tps,
-                        "train/epoch": ep,
-                        "train/step_in_epoch": step,
-                        "train/global_step": global_step,
-                        "train/lr": optim.param_groups[0]["lr"],
-                    }
-                    if grad_norm is not None and did_step:
-                        log_dict["train/grad_norm"] = grad_norm
-                    wandb.log(log_dict, step=global_step)
-
-                for k in running.keys():
-                    running[k] = 0.0
-
-        log.info("Done train!")
-        # save epoch ckpt
         if args.save:
-            if args.lora:
-                # Save ONLY the LoRA adapter (small) from the backbone
-                adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
-                os.makedirs(adapter_dir, exist_ok=True)
+            train_cfg_path = os.path.join(args.save_dir, "train_config.json")
+            with open(train_cfg_path, "w") as f:
+                json.dump(cfg_to_save, f, ensure_ascii=False, indent=2)
 
-                # Save LoRA weights & config (creates adapter_config.json + adapter_model.safetensors)
-                model.backbone.save_pretrained(adapter_dir)
+        wandb_run = init_wandb(args, cfg_to_save)
+        if wandb_run is not None:
+            wandb.config.update({"vocab_size": len(tok), 
+                                "num_samples": len(ds_train),
+                                "spec/mode": "ALL" if args.unified_spec else args.exam_type,
+                                "spec/total_dim": spec.total_dim,
+                                "spec/segment_span": (
+                                        spec.span("segment").start,
+                                        spec.span("segment").stop
+                                    ),
+                                }, allow_val_change=True)
+            if args.watch_model:
+                wandb.watch(model, log="gradients", log_freq=max(1, args.log_every), log_graph=False)
 
-                # Add a tiny meta file with run-specific info (handy when resuming)
-                try:
-                    meta = {
-                        "epoch": ep,
-                        "global_step": global_step,
-                        "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
-                    }
-                    with open(os.path.join(adapter_dir, "meta.json"), "w") as f:
-                        json.dump(meta, f, ensure_ascii=False, indent=2)
-                except Exception as e:
-                    log.warning(f"[save:lora] warning: failed to write meta.json: {e}")
+        log.info(f"[config] save_dir={args.save_dir}, total_steps={total_steps}, fp16={args.fp16}, bf16={args.bf16}")
 
-                log.info(f"[save:lora] {adapter_dir}")
-                if wandb_run is not None:
-                    wandb.log({"ckpt/adapter_epoch": ep, "ckpt/adapter_path": adapter_dir}, step=global_step)
+        # -------- Train Loop --------
+        log.info("Train start......")
+        best = float("inf")
+        global_step = 0
+        did_shape_assert = False
 
-                # ---- optional best-by-last-epoch loss (same rule you had) ----
-                if args.save_best and parts["L_total"] < best:
-                    best = parts["L_total"]
-                    best_dir = os.path.join(args.save_dir, "best_lora")
-                    os.makedirs(best_dir, exist_ok=True)
-                    model.backbone.save_pretrained(best_dir)
-                    try:
-                        with open(os.path.join(best_dir, "meta.json"), "w") as f:
-                            json.dump({"best_L_total": best, "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, f, ensure_ascii=False, indent=2)
-                    except Exception as e:
-                        log.warning(f"[best:lora] warning: failed to write meta.json: {e}")
-                    log.info(f"[best:lora] {best_dir}  L_total={best:.4f}")
+        for ep in range(1, args.epochs + 1):
+            model.train()
+            running = {"L_total": 0.0, "L_text": 0.0, "L_struct": 0.0, "L_eos": 0.0}
+            accum_count = 0
+            step_start = time.time()
+
+            # tqdm over training batches for this epoch
+            pbar = tqdm(
+                dl_train,
+                total=len(dl_train),
+                desc=f"Train ep{ep}",
+                dynamic_ncols=True,
+                leave=True,
+            )
+
+            for step, batch in enumerate(pbar, start=1):
+                input_ids      = batch["input_ids"].to(device)
+                attention_mask = batch["attention_mask"].to(device)
+                labels_text    = batch["labels_text"].to(device)
+                labels_struct  = batch["labels_struct"].to(device)
+                labels_eos     = batch["labels_eos"].to(device)
+
+                with torch.amp.autocast(
+                    device_type="cuda" if torch.cuda.is_available() else "cpu",
+                    dtype=autocast_dtype,
+                    enabled=use_autocast,
+                ):
+                    lm_logits, struct_logits, eos_logits = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask
+                    )
+                    loss, parts = total_loss(
+                        lm_logits, labels_text,
+                        struct_logits, labels_struct,
+                        eos_logits, labels_eos,
+                        spec, W,
+                        eos_keep_families={"segment","lesion_type","actions"},
+                    )
+                    
+                    # ---- non-finite loss guard (every batch) ----
+                    if not torch.isfinite(loss):
+                        log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
+                        optim.zero_grad(set_to_none=True)
+                        continue
+
+                    # Optional visibility into LM targets
+                    lm_valid = int((labels_text != PAD_IGNORE).sum().item())
+                    if lm_valid == 0:
+                        log.warning(f"[warn] ep{ep} step{step}: zero LM targets in batch; continuing")
+                        # you can choose to continue; lm_loss will return 0.0 now
+
+                    # Skip non-finite losses (defensive during debugging)
+                    if not torch.isfinite(torch.as_tensor(parts["L_total"])):
+                        log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
+                        optim.zero_grad(set_to_none=True)
+                        continue
+
+                    # ---- one-time diagnostics & shape sanity ----
+                    if not did_shape_assert:
+                        # 1) Check all logits for NaNs / Infs
+                        for nm, t in [
+                            ("lm_logits", lm_logits),
+                            ("struct_logits", struct_logits),
+                            ("eos_logits", eos_logits),
+                        ]:
+                            if not torch.isfinite(t).all():
+                                nf = (~torch.isfinite(t)).sum().item()
+                                log.warning(f"[nan] {nm} has {nf} non-finite values, shape={tuple(t.shape)}")
+                                raise RuntimeError(f"Non-finite {nm}")
+
+                        # 2) Check labels for NaNs / Infs
+                        for nm, t in [
+                            ("labels_struct", labels_struct),
+                            ("labels_eos", labels_eos),
+                            ("labels_text", labels_text.float()),
+                        ]:
+                            if not torch.isfinite(t).all():
+                                log.warning(f"[nan] {nm} has non-finite values")
+                                raise RuntimeError(f"Non-finite {nm}")
+
+                        # 3) Shape match once
+                        sdim, edim = struct_logits.shape[-1], eos_logits.shape[-1]
+                        if sdim != spec.total_dim or edim != len(spec.slots):
+                            log.warning(
+                                f"[shape-mismatch] struct_logits={struct_logits.shape}, eos_logits={eos_logits.shape}, "
+                                f"spec.total_dim={spec.total_dim}, num_slots={len(spec.slots)}"
+                            )
+                        assert sdim == spec.total_dim and edim == len(spec.slots)
+                        log.info(f"[shape-ok] struct={sdim}, eos={edim} matched spec.")
+
+                        did_shape_assert = True
+
+                # scale for accumulation
+                loss = loss / max(1, args.accum_steps)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+
+                accum_count += 1
+                grad_norm = None  # will log on optimizer step
+                did_step = False
+
+                if accum_count >= args.accum_steps:
+                    if args.grad_clip and args.grad_clip > 0:
+                        if scaler.is_enabled():
+                            scaler.unscale_(optim)
+                        # Capture grad norm via clip helper (returns total norm)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()
+                        if wandb_run is not None:
+                            wandb.log({"train/grad_norm": float(grad_norm)}, step=global_step)
+                    if scaler.is_enabled():
+                        scaler.step(optim)
+                        scaler.update()
+                    else:
+                        optim.step()
+                    optim.zero_grad(set_to_none=True)
+                    sched.step()
+                    accum_count = 0
+                    global_step += 1
+                    did_step = True
+
+                # running stats (un-averaged over accum)
+                for k in running.keys():
+                    running[k] += parts[k]
+
+                # periodic console + wandb logs
+                if (step % args.log_every) == 0:
+                    denom = float(args.log_every)
+                    dt = time.time() - step_start
+                    step_start = time.time()
+                    # rough tokens/sec proxy: batch_size * max_input per log window (prefill-heavy)
+                    toks = args.batch_size * args.max_input * args.log_every
+                    tps = toks / max(dt, 1e-8)
+
+                    avg_L_total  = running["L_total"]/denom
+                    avg_L_text   = running["L_text"]/denom
+                    avg_L_struct = running["L_struct"]/denom
+                    avg_L_eos    = running["L_eos"]/denom
+
+                    msg = (f"[ep {ep}] step {step:>5}  gs {global_step:>5}  "
+                        f"L_total={avg_L_total:.4f}  "
+                        f"L_text={avg_L_text:.4f}  "
+                        f"L_struct={avg_L_struct:.4f}  "
+                        f"L_eos={avg_L_eos:.4f}  "
+                        f"toks/s~{tps:.1f}")
+                    log.info(msg)
+
+                    # keep tqdm bar aligned with the same stats
+                    pbar.set_postfix({
+                        "L_total": f"{avg_L_total:.3f}",
+                        "L_text":  f"{avg_L_text:.3f}",
+                        "L_struct":f"{avg_L_struct:.3f}",
+                        "L_eos":   f"{avg_L_eos:.3f}",
+                        "toks/s":  f"{tps:.0f}",
+                    })
+
                     if wandb_run is not None:
-                        wandb.log({"ckpt/best_L_total": best, "ckpt/best_adapter_path": best_dir}, step=global_step)
+                        log_dict = {
+                            "train/L_total": avg_L_total,
+                            "train/L_text": avg_L_text,
+                            "train/L_struct": avg_L_struct,
+                            "train/L_eos": avg_L_eos,
+                            "train/tokens_per_s_approx": tps,
+                            "train/epoch": ep,
+                            "train/step_in_epoch": step,
+                            "train/global_step": global_step,
+                            "train/lr": optim.param_groups[0]["lr"],
+                        }
+                        if grad_norm is not None and did_step:
+                            log_dict["train/grad_norm"] = grad_norm
+                        wandb.log(log_dict, step=global_step)
 
-            else:
-                # Full model checkpoint (non-LoRA)
-                ckpt_path = os.path.join(args.save_dir, f"epoch{ep}.pt")
-                torch.save(
-                    {
-                        "model": model.state_dict(),
-                        "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
-                        "epoch": ep,
-                        "global_step": global_step,
-                    },
-                    ckpt_path,
-                )
-                log.info(f"[save] {ckpt_path}")
-                if wandb_run is not None:
-                    wandb.log({"ckpt/epoch": ep, "ckpt/path": ckpt_path}, step=global_step)
+                    for k in running.keys():
+                        running[k] = 0.0
 
-                # ---- optional best-by-last-epoch loss (crude but simple) ----
-                if args.save_best and parts["L_total"] < best:
-                    best = parts["L_total"]
-                    best_path = os.path.join(args.save_dir, "best.pt")
+            log.info("Done train!")
+            # save epoch ckpt
+            if args.save:
+                if args.lora:
+                    # Save ONLY the LoRA adapter (small) from the backbone
+                    adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
+                    os.makedirs(adapter_dir, exist_ok=True)
+
+                    # Save LoRA weights & config (creates adapter_config.json + adapter_model.safetensors)
+                    model.backbone.save_pretrained(adapter_dir)
+
+                    # Add a tiny meta file with run-specific info (handy when resuming)
+                    try:
+                        meta = {
+                            "epoch": ep,
+                            "global_step": global_step,
+                            "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                        }
+                        with open(os.path.join(adapter_dir, "meta.json"), "w") as f:
+                            json.dump(meta, f, ensure_ascii=False, indent=2)
+                    except Exception as e:
+                        log.warning(f"[save:lora] warning: failed to write meta.json: {e}")
+
+                    log.info(f"[save:lora] {adapter_dir}")
+                    if wandb_run is not None:
+                        wandb.log({"ckpt/adapter_epoch": ep, "ckpt/adapter_path": adapter_dir}, step=global_step)
+
+                    # ---- optional best-by-last-epoch loss (same rule you had) ----
+                    if args.save_best and parts["L_total"] < best:
+                        best = parts["L_total"]
+                        best_dir = os.path.join(args.save_dir, "best_lora")
+                        os.makedirs(best_dir, exist_ok=True)
+                        model.backbone.save_pretrained(best_dir)
+                        try:
+                            with open(os.path.join(best_dir, "meta.json"), "w") as f:
+                                json.dump({"best_L_total": best, "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, f, ensure_ascii=False, indent=2)
+                        except Exception as e:
+                            log.warning(f"[best:lora] warning: failed to write meta.json: {e}")
+                        log.info(f"[best:lora] {best_dir}  L_total={best:.4f}")
+                        if wandb_run is not None:
+                            wandb.log({"ckpt/best_L_total": best, "ckpt/best_adapter_path": best_dir}, step=global_step)
+
+                else:
+                    # Full model checkpoint (non-LoRA)
+                    ckpt_path = os.path.join(args.save_dir, f"epoch{ep}.pt")
                     torch.save(
                         {
                             "model": model.state_dict(),
                             "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
                             "epoch": ep,
                             "global_step": global_step,
-                            "best_L_total": best,
                         },
-                        best_path,
+                        ckpt_path,
                     )
-                    log.info(f"[best] {best_path}  L_total={best:.4f}")
+                    log.info(f"[save] {ckpt_path}")
                     if wandb_run is not None:
-                        wandb.log({"ckpt/best_L_total": best, "ckpt/best_path": best_path}, step=global_step)
-        else:
-            log.info(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
-            if wandb_run is not None:
-                wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
+                        wandb.log({"ckpt/epoch": ep, "ckpt/path": ckpt_path}, step=global_step)
+
+                    # ---- optional best-by-last-epoch loss (crude but simple) ----
+                    if args.save_best and parts["L_total"] < best:
+                        best = parts["L_total"]
+                        best_path = os.path.join(args.save_dir, "best.pt")
+                        torch.save(
+                            {
+                                "model": model.state_dict(),
+                                "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                                "epoch": ep,
+                                "global_step": global_step,
+                                "best_L_total": best,
+                            },
+                            best_path,
+                        )
+                        log.info(f"[best] {best_path}  L_total={best:.4f}")
+                        if wandb_run is not None:
+                            wandb.log({"ckpt/best_L_total": best, "ckpt/best_path": best_path}, step=global_step)
+            else:
+                log.info(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
+                if wandb_run is not None:
+                    wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
+        
+        # -----Eval loop -------------
+        log.info("Evaluation start......")
+
+        try:
+            # If you later add a real val loader, bind it to `val_loader` before this point.
+            data_loader_for_eval = dl_eval
+            eval_batches = args.num_eval_batches
+            if eval_batches <= 0:
+                eval_batches = len(data_loader_for_eval)
+
+            eval_res = evaluate(
+                model=model,
+                data_loader=data_loader_for_eval,
+                tok=tok,
+                FIELD_DICT=FIELD_DICT,
+                families={"segments","lesion_type","actions"},
+                device=("cuda" if torch.cuda.is_available() else "cpu"),
+                num_eval_batches=eval_batches,
+                max_new_tokens=args.max_target,
+                bert_lang="zh",
+                wandb_run=wandb_run
+            )
+        except Exception as e:
+            log.warning(f"[eval] skipped due to error: {e}")
+        
+        log.info("Done evaluation!")
+        
+        if wandb_run is not None:
+            wandb_run.finish()
     
-    # -----Eval loop -------------
-    log.info("Evaluation start......")
+    else: # args.mode == "test"
+        # ---------- Test-only mode ----------
+        log.info("Test mode: skipping training and running evaluation on test split only.")
 
-    try:
-        # If you later add a real val loader, bind it to `val_loader` before this point.
-        data_loader_for_eval = dl_eval
-        eval_batches = args.num_eval_batches
-        if eval_batches <= 0:
-            eval_batches = len(data_loader_for_eval)
+        # You can still init wandb for test if you want metrics logged; for now, keep it simple:
+        wandb_run = None
 
-        eval_res = evaluate(
+        test_batches = args.num_eval_batches
+        if test_batches <= 0:
+            test_batches = len(dl_test)
+
+        res = evaluate(
             model=model,
-            data_loader=data_loader_for_eval,
+            data_loader=dl_test,
             tok=tok,
             FIELD_DICT=FIELD_DICT,
             families={"segments","lesion_type","actions"},
             device=("cuda" if torch.cuda.is_available() else "cpu"),
-            num_eval_batches=eval_batches,
+            num_eval_batches=test_batches,
             max_new_tokens=args.max_target,
             bert_lang="zh",
-            wandb_run=wandb_run
+            wandb_run=wandb_run,
         )
-    except Exception as e:
-        log.warning(f"[eval] skipped due to error: {e}")
-    
-    log.info("Done evaluation!")
-    
-    if wandb_run is not None:
-        wandb_run.finish()
+
+        preds = res.get("preds_text", [])
+        refs  = res.get("refs_text", [])
+
+        # Export to CSV for manual inspection / comparison
+        rows_out = []
+        for i, (p, r) in enumerate(zip(preds, refs)):
+            rows_out.append({
+                "idx": i,
+                "pred_text": p,
+                "ref_text": r,
+            })
+        df_out = pd.DataFrame(rows_out)
+        df_out.to_csv(args.test_output, index=False, encoding="utf-8-sig")
+
+        log.info(f"[test] wrote {len(rows_out)} rows to {args.test_output}")
 
 if __name__ == "__main__":
     main()
