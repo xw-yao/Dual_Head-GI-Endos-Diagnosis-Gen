@@ -13,7 +13,7 @@ import torch
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_scheduler, GenerationConfig, StoppingCriteriaList
 from transformers.generation.logits_process import LogitsProcessorList
-from peft import PeftModel, LoraConfig, get_peft_model, TaskType
+from peft import PeftModel, PeftConfig, LoraConfig, get_peft_model
 
 # local imports (your package)
 from src.schema import build_struct_spec
@@ -32,6 +32,7 @@ from utils.alignment_utils import make_alignment
 from utils.slot_extractors import extract_slots_with_pattern_map
 from utils.logits_processor import CopyNgramPenalty
 from utils.stoptag import StopOnAnySequence
+from utils.corruption_detect import PROBE_EXAMPLES, tiny_generate, looks_corrupted
 
 # -----------------------------
 # Utils
@@ -54,6 +55,16 @@ def parse_args():
         default="train",
         choices=["train", "test"],
         help="train: train+eval on train/eval splits; test: test-only eval on <csv_path>.test.csv and export preds.",
+    )
+    ap.add_argument(
+        "--baseline",
+        action="store_true",
+        help=(
+            "Use text-only baseline:\n"
+            "  - Train Head-A (text) only (no struct head, no EOS head loss).\n"
+            "  - During evaluation, EndoScore = TextScore only.\n"
+            "If not set, runs full dual-head training (Head-A + Head-B + EOS)."
+        ),
     )
 
     # data / model
@@ -90,6 +101,12 @@ def parse_args():
     ap.add_argument("--w_text", type=float, default=1.0)
     ap.add_argument("--w_struct", type=float, default=1.0)
     ap.add_argument("--w_eos", type=float, default=0.5)
+
+    # metrices
+    metric_group = ap.add_argument_group("EndoScore / metric weights")
+    metric_group.add_argument("--metric_wA", type=float, default=0.4,)
+    metric_group.add_argument("--metric_wB", type=float, default=0.4,)
+    metric_group.add_argument("--metric_wAB", type=float, default=0.2,)
 
     # misc
     ap.add_argument("--seed", type=int, default=42)
@@ -174,15 +191,14 @@ def main():
     )
     log = logging.getLogger(__name__)
 
-    # ---- Sanity: test mode must load a checkpoint / adapter ----
-    if args.mode == "test" and not args.resume:
-        raise ValueError(
-            "In test mode you must pass --resume pointing to a trained checkpoint "
-            "(for full model .pt) or a LoRA adapter directory (with --lora)."
-        )
+    # # ---- Sanity: test mode must load a checkpoint / adapter ----
+    # if args.mode == "test" and not args.resume:
+    #     raise ValueError(
+    #         "In test mode you must pass --resume pointing to a trained checkpoint "
+    #         "(for full model .pt) or a LoRA adapter directory (with --lora)."
+    #     )
 
     set_seed(args.seed)
-    log.info(f"[config] Checkpoint saving: {args.save}")
     if args.save:
         os.makedirs(args.save_dir, exist_ok=True)
 
@@ -316,13 +332,13 @@ def main():
         assert t in tok.get_added_vocab(), f"Missing special token in tokenizer: {t}"
 
     # 1) CSV gold field should roundtrip exactly (no tags here)
-    sample_ref = str(ds_train.rows[0]["诊断/建议"]).strip()
+    sample_ref = str(ds_for_checks.rows[0]["诊断/建议"]).strip()
     ids = tok.encode(sample_ref, add_special_tokens=False)
     decoded = tok.decode(ids, skip_special_tokens=False)
     assert decoded == sample_ref, f"Tokenizer roundtrip failed!\nREF: {sample_ref}\nDEC: {decoded}"
 
     # 2) Dataset target should decode to colon-style (tags removed by skip_special_tokens=True)
-    ex = ds_train[0]  # uses EndoDataset.__getitem__
+    ex = ds_for_checks[0]  # uses EndoDataset.__getitem__
     labels_ids = ex["labels_text"].clone()
     labels_ids[labels_ids == PAD_IGNORE] = tok.pad_token_id  # unmask LM pads for decoding
     # keep only non-pad tokens (left-padded batch)
@@ -336,6 +352,81 @@ def main():
     # 3) Stop token should be a single id (fast EOS path)
     adv_ids_once = tok.encode("</ADV>", add_special_tokens=False)
     assert len(adv_ids_once) == 1, f"</ADV> should be one token, got {adv_ids_once}"
+
+    # ----- Loss weights & metric weights (common to train/test) -----
+    if args.baseline:
+        # Text-only baseline: train Head-A only, EndoScore from TextScore only.
+        W = LossWeights(1.0, 0.0, 0.0)
+        metric_weights = {"A": 1.0, "B": 0.0, "AB": 0.0}
+    else:
+        # Dual-head mode: use user-specified loss weights and EndoScore blend.
+        W = LossWeights(args.w_text, args.w_struct, args.w_eos)
+        metric_weights = {
+            "A": args.metric_wA,
+            "B": args.metric_wB,
+            "AB": args.metric_wAB,
+        }
+
+    # ---- Loss weight sanity guard ----
+    total_w = W.w_text + W.w_struct + W.w_eos
+    if total_w <= 0:
+        raise ValueError(
+            "Invalid loss weights: w_text + w_struct + w_eos = 0.\n"
+            "At least one of them must be > 0 "
+            "(e.g., text-only baseline: --baseline OR --w_text=1 --w_struct=0 --w_eos=0)."
+        )
+
+    # ----- Config summary prints -----
+    log.info("========== Training / Eval Config ==========")
+
+    mode_desc = "YES (text-only Head-A)" if args.baseline else "NO (dual-head A+B+EOS)"
+    log.info(f"[config] mode={args.mode}  baseline={mode_desc}")
+    log.info(f"[config] base_model={args.base_model}")
+    log.info(f"[config] csv_path={args.csv_path}")
+    log.info(f"[config] exam_type={args.exam_type}  unified_spec={args.unified_spec}")
+    log.info(f"[config] prompt_instruction={args.prompt}")
+
+    log.info(
+        f"[config] LoRA={args.lora} "
+        f"(r={args.r}, alpha={args.lora_alpha}, dropout={args.lora_dropout})"
+    )
+    log.info(f"[config] resume={args.resume or 'None'}")
+
+    if args.mode == "train":
+        n_train = len(ds_train)
+        n_eval  = len(ds_eval)
+        log.info(
+            f"[config] epochs={args.epochs}  batch_size={args.batch_size}  "
+            f"accum_steps={args.accum_steps}"
+        )
+        log.info(
+            f"[config] lr={args.lr:.2e}  weight_decay={args.weight_decay:g}  "
+            f"scheduler={args.scheduler}  warmup_steps={args.warmup_steps}"
+        )
+        log.info(
+            f"[config] num_train_samples={n_train}  num_eval_samples={n_eval}"
+        )
+    else:
+        n_test = len(ds_test)
+        log.info(f"[config] num_test_samples={n_test}")
+
+    # precision flags (fp16 vs bf16)
+    log.info(f"[config] precision flags: fp16={args.fp16}  bf16={args.bf16}")
+
+    # Loss weights (training)
+    log.info(
+        f"[config] loss_weights (training): "
+        f"w_text={W.w_text:.3f}  w_struct={W.w_struct:.3f}  w_eos={W.w_eos:.3f}"
+    )
+
+    # Metric weights for EndoScore
+    log.info(
+        f"[config] metric_weights (EndoScore): "
+        f"A={metric_weights['A']:.3f}  B={metric_weights['B']:.3f}  AB={metric_weights['AB']:.3f}"
+    )
+
+    log.info(f"[config] Checkpoint saving: {args.save} (save_dir={args.save_dir})")
+    log.info("============================================")
 
     # -------- Model --------
     model = DualHeadLM(model_name=args.base_model, struct_spec=spec)
@@ -361,28 +452,28 @@ def main():
     log.info(f"[tok] eos_token: {tok.eos_token} id: {tok.eos_token_id}")
 
     # 3) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
+    # 3) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
     if args.lora:
-        lora_config = LoraConfig(
-            task_type=TaskType.CAUSAL_LM,
-            r=args.r,
-            lora_alpha=args.lora_alpha,
-            lora_dropout=args.lora_dropout,
-            target_modules=["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"],
-        )
-        model.backbone = get_peft_model(model.backbone, lora_config)
-        try:
-            model.backbone.print_trainable_parameters()
-        except Exception:
-            pass
-
-    if args.resume:
-        if args.lora:
-            model.backbone = PeftModel.from_pretrained(model.backbone, args.resume)
-            log.info(f"[resume] loaded LoRA adapter from {args.resume}")
+        if args.resume:
+            peft_cfg = PeftConfig.from_pretrained(args.resume)
+            log.info(f"[lora] loading adapter from {args.resume} (r={peft_cfg.r}, alpha={peft_cfg.lora_alpha})")
+            model.backbone = PeftModel.from_pretrained(
+                model.backbone,
+                args.resume,
+            )
         else:
-            ckpt = torch.load(args.resume, map_location="cpu")
-            model.load_state_dict(ckpt["model"], strict=False)
-            log.info(f"[resume] loaded weights from {args.resume}")
+            lora_config = LoraConfig(
+                r=args.r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                bias="none",
+                task_type="CAUSAL_LM",
+            )
+            model.backbone = get_peft_model(model.backbone, lora_config)
+            model.backbone.print_trainable_parameters()
+    elif args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu")
+        model.load_state_dict(ckpt["model"], strict=False)
 
     # 4) (Re)apply a clean generation config LAST so warnings go away
     gc = GenerationConfig.from_model_config(model.backbone.config)
@@ -799,8 +890,7 @@ def main():
                 stopping_criteria = None if eos_arg is not None else StoppingCriteriaList([StopOnAnySequence([adv_ids_once])])
 
                 if args.debug:
-                    log.debug("[debug] stop=", "single-token" if eos_arg is not None else f"sequence {adv_ids_once}")
-
+                    log.debug(f"[debug] stop= {'single-token' if eos_arg is not None else f'sequence {adv_ids_once}'}")
                 # Build bad_words_ids
                 ban_tokens = [
                     "<INSTR>", "<INPUT>",
@@ -951,12 +1041,24 @@ def main():
                 # Improved per-batch debug prints (show first up to 2 items of this batch)
                 if args.debug:
                     show_n = min(2, len(decoded), len(gen_only_list))
+                    # 1) per-batch debug
                     for i in range(show_n):
                         gen_text = tok.decode(gen_only_list[i].tolist(), skip_special_tokens=True)[:160]
                         log.debug(f"[batch{b_idx}/i{i}] gen_only_raw: {gen_text}")
                         log.debug(f"[batch{b_idx}/i{i}] decoded_raw: {decoded_raw[i][:160]}")
                         log.debug(f"[batch{b_idx}/i{i}] decoded_norm: {decoded[i][:160]}")
                         log.debug(f"[postproc{i}] raw→norm: {decoded_raw[i][:120]!r} -> {decoded[i][:120]!r}")
+                    
+                    # 2) NEW: show input + gold + pred
+                    gold_texts  = _decode_labels_to_text(labels_text, tok)
+                    input_texts = tok.batch_decode(batch["input_ids"].tolist(), skip_special_tokens=False)
+
+                    for i in range(show_n):
+                        log.debug("\n================= EVAL DEBUG SAMPLE %d =================", i)
+                        log.debug("[INPUT]: %r", input_texts[i][:400])
+                        log.debug("[GOLD ]: %r", gold_texts[i])
+                        log.debug("[PRED ]: %r", decoded[i])
+                        log.debug("[RAW  ]: %r", decoded_raw[i])
 
                 # Store for metrics
                 if decoded:
@@ -1037,8 +1139,8 @@ def main():
             AB_consist = consistency_macro_f1(yA, yB)
         else:
             AB_consist = 0.0
-
-        final_endo = endo_score(A_text, B_struct, AB_consist, weights={"A":0.4,"B":0.4,"AB":0.2})
+        
+        final_endo = endo_score(A_text, B_struct, AB_consist, weights=metric_weights)
         
         # 6) Print + wandb
         log.info(f"Samples: {len(preds_text)}")
@@ -1048,7 +1150,7 @@ def main():
         log.info(f"EndoScore={final_endo:.4f}")
 
         if wandb_run is not None:
-            wandb_run.log({
+            wandb.log({
                 "eval/samples": len(preds_text),
                 "eval/rougeL": rougeL,
                 "eval/chrf": chrf,
@@ -1059,7 +1161,10 @@ def main():
                 "eval/StructScore": B_struct,
                 "eval/ConsistScore": AB_consist,
                 "eval/EndoScore": final_endo,
-            })
+                "eval/global_step": global_step,
+            },
+            step=global_step,
+            )
 
         return {
             "TextScore": A_text, "StructScore": B_struct, "ConsistScore": AB_consist, "EndoScore": final_endo,
@@ -1087,25 +1192,10 @@ def main():
         use_autocast = args.fp16 or args.bf16
         autocast_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else None)
         scaler = torch.amp.GradScaler(enabled=args.fp16 and torch.cuda.is_available())
-
-        W = LossWeights(args.w_text, args.w_struct, args.w_eos)
-        # ---- Loss weight sanity guard ----
-        total_w = W.w_text + W.w_struct + W.w_eos
-        if total_w <= 0:
-            raise ValueError(
-                "Invalid loss weights: w_text + w_struct + w_eos = 0. "
-                "At least one of them must be > 0 (e.g., text-only baseline: --w_text=1 --w_struct=0 --w_eos=0)."
-            )
-
+        
         eos_mask = make_eos_family_mask(spec, {"segment","lesion_type","actions"})
         log.info(f"EOS keep sum = {int(eos_mask.sum().item())} / {len(spec.slots)}")
-
-        precision_mode = (
-            "fp16" if args.fp16 else
-            "bf16" if args.bf16 else
-            "fp32"
-        )
-        log.info(f"[precision] mode={precision_mode}  autocast={use_autocast}  dtype={autocast_dtype}")
+        log.info(f"[precision-runtime] autocast={use_autocast}  dtype={autocast_dtype}")
 
         # -------- Save Config & Init W&B --------
         # Build config in-memory ALWAYS, write to disk ONLY if --save
@@ -1130,11 +1220,12 @@ def main():
             if args.watch_model:
                 wandb.watch(model, log="gradients", log_freq=max(1, args.log_every), log_graph=False)
 
-        log.info(f"[config] save_dir={args.save_dir}, total_steps={total_steps}, fp16={args.fp16}, bf16={args.bf16}")
+        log.info(f"[train] steps_per_epoch={steps_per_epoch}, total_steps={total_steps}")
 
         # -------- Train Loop --------
         log.info("Train start......")
-        best = float("inf")
+        best_endo = float("-inf")   # track best EndoScore across epochs
+        best_epoch = None
         global_step = 0
         did_shape_assert = False
 
@@ -1254,6 +1345,28 @@ def main():
                         scaler.update()
                     else:
                         optim.step()
+                    
+                    # ---- Tiny probe eval callback ----
+                    EVAL_EVERY = 2  # adjust as you like
+
+                    if global_step % EVAL_EVERY == 0 and global_step > 0:
+                        log.info(f"[probe] Running tiny eval at global_step={global_step}...")
+                        # Make sure backbone is in eval mode for generation
+                        was_training = model.backbone.training
+                        model.backbone.eval()
+                        try:
+                            for i, ex in enumerate(PROBE_EXAMPLES):
+                                pred = tiny_generate(model.backbone, tok, ex["text"])
+                                log.info(f"[probe/{i}] {pred}")
+
+                                if looks_corrupted(pred):
+                                    log.error(f"[probe/{i}] DETECTED CORRUPTION — aborting training!")
+                                    raise SystemExit("LoRA divergence detected")
+                        finally:
+                            if was_training:
+                                model.backbone.train()
+                    # ---- End tiny probe eval ----
+
                     optim.zero_grad(set_to_none=True)
                     sched.step()
                     accum_count = 0
@@ -1315,14 +1428,39 @@ def main():
                         running[k] = 0.0
 
             log.info("Done train!")
-            # save epoch ckpt
+
+            # ----- Eval after this epoch -----
+            log.info(f"Evaluation on eval split after epoch {ep}...")
+            eval_res = None
+            try:
+                data_loader_for_eval = dl_eval
+                eval_batches = args.num_eval_batches
+                if eval_batches <= 0:
+                    eval_batches = len(data_loader_for_eval)
+
+                eval_res = evaluate(
+                    model=model,
+                    data_loader=data_loader_for_eval,
+                    tok=tok,
+                    FIELD_DICT=FIELD_DICT,
+                    families={"segments","lesion_type","actions"},
+                    device=("cuda" if torch.cuda.is_available() else "cpu"),
+                    num_eval_batches=eval_batches,
+                    max_new_tokens=args.max_target,
+                    bert_lang="zh",
+                    wandb_run=wandb_run,
+                )
+            except Exception as e:
+                log.warning(f"[eval] epoch {ep} skipped due to error: {e}")
+
+            # -------- Save epoch ckpt + best-by-EndoScore --------
             if args.save:
+                # Per-epoch save
                 if args.lora:
                     # Save ONLY the LoRA adapter (small) from the backbone
                     adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
                     os.makedirs(adapter_dir, exist_ok=True)
 
-                    # Save LoRA weights & config (creates adapter_config.json + adapter_model.safetensors)
                     model.backbone.save_pretrained(adapter_dir)
 
                     # Add a tiny meta file with run-specific info (handy when resuming)
@@ -1341,20 +1479,35 @@ def main():
                     if wandb_run is not None:
                         wandb.log({"ckpt/adapter_epoch": ep, "ckpt/adapter_path": adapter_dir}, step=global_step)
 
-                    # ---- optional best-by-last-epoch loss (same rule you had) ----
-                    if args.save_best and parts["L_total"] < best:
-                        best = parts["L_total"]
-                        best_dir = os.path.join(args.save_dir, "best_lora")
-                        os.makedirs(best_dir, exist_ok=True)
-                        model.backbone.save_pretrained(best_dir)
-                        try:
-                            with open(os.path.join(best_dir, "meta.json"), "w") as f:
-                                json.dump({"best_L_total": best, "spec_kind": ("ALL" if args.unified_spec else args.exam_type)}, f, ensure_ascii=False, indent=2)
-                        except Exception as e:
-                            log.warning(f"[best:lora] warning: failed to write meta.json: {e}")
-                        log.info(f"[best:lora] {best_dir}  L_total={best:.4f}")
-                        if wandb_run is not None:
-                            wandb.log({"ckpt/best_L_total": best, "ckpt/best_adapter_path": best_dir}, step=global_step)
+                    # ---- Best checkpoint by EndoScore ----
+                    if args.save_best and eval_res is not None:
+                        cur_endo = eval_res.get("EndoScore", None)
+                        if cur_endo is not None and cur_endo > best_endo:
+                            best_endo = cur_endo
+                            best_epoch = ep
+                            best_dir = os.path.join(args.save_dir, "best_lora")
+                            os.makedirs(best_dir, exist_ok=True)
+                            model.backbone.save_pretrained(best_dir)
+                            try:
+                                with open(os.path.join(best_dir, "meta.json"), "w") as f:
+                                    json.dump(
+                                        {
+                                            "best_EndoScore": best_endo,
+                                            "best_epoch": best_epoch,
+                                            "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                                        },
+                                        f,
+                                        ensure_ascii=False,
+                                        indent=2,
+                                    )
+                            except Exception as e:
+                                log.warning(f"[best:lora] warning: failed to write meta.json: {e}")
+                            log.info(f"[best:lora] {best_dir}  EndoScore={best_endo:.4f}")
+                            if wandb_run is not None:
+                                wandb.log(
+                                    {"ckpt/best_EndoScore": best_endo, "ckpt/best_adapter_path": best_dir},
+                                    step=global_step,
+                                )
 
                 else:
                     # Full model checkpoint (non-LoRA)
@@ -1372,55 +1525,36 @@ def main():
                     if wandb_run is not None:
                         wandb.log({"ckpt/epoch": ep, "ckpt/path": ckpt_path}, step=global_step)
 
-                    # ---- optional best-by-last-epoch loss (crude but simple) ----
-                    if args.save_best and parts["L_total"] < best:
-                        best = parts["L_total"]
-                        best_path = os.path.join(args.save_dir, "best.pt")
-                        torch.save(
-                            {
-                                "model": model.state_dict(),
-                                "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
-                                "epoch": ep,
-                                "global_step": global_step,
-                                "best_L_total": best,
-                            },
-                            best_path,
-                        )
-                        log.info(f"[best] {best_path}  L_total={best:.4f}")
-                        if wandb_run is not None:
-                            wandb.log({"ckpt/best_L_total": best, "ckpt/best_path": best_path}, step=global_step)
+                    # ---- Best checkpoint by EndoScore ----
+                    if args.save_best and eval_res is not None:
+                        cur_endo = eval_res.get("EndoScore", None)
+                        if cur_endo is not None and cur_endo > best_endo:
+                            best_endo = cur_endo
+                            best_epoch = ep
+                            best_path = os.path.join(args.save_dir, "best.pt")
+                            torch.save(
+                                {
+                                    "model": model.state_dict(),
+                                    "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
+                                    "epoch": ep,
+                                    "global_step": global_step,
+                                    "best_EndoScore": best_endo,
+                                },
+                                best_path,
+                            )
+                            log.info(f"[best] {best_path}  EndoScore={best_endo:.4f}")
+                            if wandb_run is not None:
+                                wandb.log(
+                                    {"ckpt/best_EndoScore": best_endo, "ckpt/best_path": best_path},
+                                    step=global_step,
+                                )
             else:
                 log.info(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
                 if wandb_run is not None:
                     wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
-        
-        # -----Eval loop -------------
-        log.info("Evaluation start......")
 
-        try:
-            # If you later add a real val loader, bind it to `val_loader` before this point.
-            data_loader_for_eval = dl_eval
-            eval_batches = args.num_eval_batches
-            if eval_batches <= 0:
-                eval_batches = len(data_loader_for_eval)
-
-            eval_res = evaluate(
-                model=model,
-                data_loader=data_loader_for_eval,
-                tok=tok,
-                FIELD_DICT=FIELD_DICT,
-                families={"segments","lesion_type","actions"},
-                device=("cuda" if torch.cuda.is_available() else "cpu"),
-                num_eval_batches=eval_batches,
-                max_new_tokens=args.max_target,
-                bert_lang="zh",
-                wandb_run=wandb_run
-            )
-        except Exception as e:
-            log.warning(f"[eval] skipped due to error: {e}")
-        
-        log.info("Done evaluation!")
-        
+        # end for ep in ...
+        log.info("Training + per-epoch eval finished.")
         if wandb_run is not None:
             wandb_run.finish()
     
