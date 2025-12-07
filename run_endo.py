@@ -6,7 +6,7 @@ import re, unicodedata
 import numpy as np
 import logging
 from tqdm.auto import tqdm
-from typing import Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple
 from dataclasses import asdict
 
 import torch
@@ -204,6 +204,7 @@ def main():
 
     # -------- Tokenizer --------
     tok = AutoTokenizer.from_pretrained(args.base_model, use_fast=True, trust_remote_code=True)
+    tok.padding_side = "left"
 
     # Add instruction tags so they tokenize as single tokens
     INSTR_TOKS = ["<INSTR>", "</INSTR>", "<INPUT>", "</INPUT>", "<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]
@@ -275,7 +276,7 @@ def main():
     # ---- debug print for spec sanity ----
     log.info(f"[spec] kind={'ALL' if args.unified_spec else args.exam_type}  "
         f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
-
+        
     # -------- Datasets & Dataloaders --------
     # -------- Train + Eval Datasets & Loaders --------
     if args.mode == 'train':
@@ -307,6 +308,59 @@ def main():
             collate_fn=collate_fn,
         )
         ds_for_checks = ds_train
+        
+        # ---- sanity: inspect raw EndoDataset input text ----
+        if args.debug:
+            ex0 = ds_for_checks[0]
+            ids_ds  = ex0["input_ids"]
+            mask_ds = ex0["attention_mask"]
+            L_ds    = int(ex0["input_len"])  # prompt length in non-pad tokens
+
+            # strip pads
+            padless_ids_ds = [t for t, m in zip(ids_ds.tolist(), mask_ds.tolist()) if m == 1]
+
+            # split prompt | target
+            prompt_ids_ds = padless_ids_ds[:L_ds]
+            target_ids_ds = padless_ids_ds[L_ds:]
+
+            prompt_txt = tok.decode(prompt_ids_ds, skip_special_tokens=False)
+            target_txt = tok.decode(target_ids_ds, skip_special_tokens=False)
+
+            log.info(f"[sanity/ds_prompt_row0]\n{prompt_txt}")
+            log.info(f"[sanity/ds_target_row0]\n{target_txt}")
+
+        # small subset of train rows for eval-on-train
+        if args.debug:
+            dl_train_eval = None          
+            train_eval_rows = train_rows[:min(256, len(train_rows))]
+            ds_train_eval = EndoDataset(
+                train_eval_rows, tok, specs,
+                max_input=args.max_input,
+                max_target=args.max_target,
+                use_instruct=args.prompt,
+            )
+            dl_train_eval = DataLoader(
+                ds_train_eval,
+                batch_size=args.batch_size,
+                shuffle=False,
+                num_workers=0,
+                collate_fn=collate_fn,
+            )
+        else:
+            dl_train_eval = None
+        
+        # right after you create ds_eval / eval_rows
+        if args.debug:
+            probe_examples = []
+            for j in range(3):
+                r = eval_rows[j]
+                obs = str(r["镜下所见"]).strip()
+                # Build the same style prompt as training
+                prompt_text, _ = EndoDataset._format_headA_prompt(obs, "占位诊断", "占位建议")
+                probe_examples.append({"id": f"eval_{j}", "text": prompt_text})
+        else:
+            probe_examples = PROBE_EXAMPLES  # or []
+
     else:
         # -------- Test Dataset & Loader --------
         ds_test = EndoDataset(
@@ -451,7 +505,6 @@ def main():
     log.info(f"[tok] pad_token: {tok.pad_token} id: {tok.pad_token_id}")
     log.info(f"[tok] eos_token: {tok.eos_token} id: {tok.eos_token_id}")
 
-    # 3) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
     # 3) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
     if args.lora:
         if args.resume:
@@ -624,58 +677,112 @@ def main():
         # If nothing reliable, return empty
         return ""
 
-    def _normalize_headA_to_colon(s: str) -> str:
-        s = s.replace("<|endoftext|>", "").replace("<|im_end|>", "")
-        s = s.replace("\r\n", "\n").replace("\r", "\n").strip()
-        s = _strip_meta_blocks(s)
+    def _extract_json_diag_adv(text: str) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Try to extract 诊断 / 建议 from simple JSON-like output:
+        { "诊断": "...", "建议": "..." }
+        Very forgiving: not a full JSON parser, just regexes.
+        """
+        # Collapse whitespace to simplify regex
+        compact = re.sub(r"\s+", " ", text)
+        diag_match = re.search(r'"诊断"\s*:\s*"([^"]+)"', compact)
+        adv_match  = re.search(r'"建议"\s*:\s*"([^"]+)"', compact)
 
-        # Unify obvious variants
-        s = (s.replace("【诊断】", "诊断：")
-            .replace("【建议】", "建议：")
-            .replace("Diagnosis:", "诊断：")
-            .replace("Advice:", "建议：")
-            .replace("“诊断”", "诊断")
-            .replace("“建议”", "建议")
-            .replace("建议：建议：", "建议："))
+        diag = diag_match.group(1).strip() if diag_match else None
+        adv  = adv_match.group(1).strip() if adv_match else None
+        return diag, adv
 
-        # Prefer explicit tag blocks if present
-        diag = ""
-        adv  = ""
-        m = re.search(r"<DIAG>(.*?)</DIAG>", s, flags=re.S)
-        if m: diag = m.group(1).strip()
-        m = re.search(r"<ADV>(.*?)</ADV>", s, flags=re.S)
-        if m: adv = m.group(1).strip()
+    def _extract_md_diag_adv(text: str) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Handle markdown-ish outputs like:
+        ### 诊断：
+        ...
+        ### 建议：
+        ...
+        or with bullets under each.
+        """
+        # Normalize line breaks
+        lines = text.splitlines()
 
-        # Fallback: parse colon headers (first pair only)
-        if not diag:
-            m = re.search(r"诊断[:：]\s*(.*?)(?:建议[:：]|$)", s, flags=re.S)
-            if m: diag = m.group(1).strip()
-        if not adv:
-            m = re.search(r"建议[:：]\s*(.*?)(?:\n{2,}|$)", s, flags=re.S)
-            if m: adv = m.group(1).strip()
+        # Join into one string with special marker for heading splits
+        normalized = "\n".join(lines)
 
-        # Clean up leading “建议 …” without colon
-        adv  = re.sub(r"^\s*建议(?:[:：]\s*|\s+)", "", (adv or "")).strip()
+        # Patterns for headings like "### 诊断", "### ✅ 诊断", "**诊断**", etc.
+        # We'll just look for the word '诊断' and '建议' in heading-like lines.
+        # Create crude sections.
+        sections = re.split(r"(###\s*.*诊断.*|诊断[:：]\s*|[*_]*诊断[*_]*\s*[:：]?)", normalized)
+        # sections structure is messy; safer to just find indices.
+        diag_idx = None
+        adv_idx  = None
 
-        # Squeeze spaces, trim trivial tails
-        diag = re.sub(r"\s+", " ", (diag or "")).strip(" ；;。.")
-        adv  = re.sub(r"\s+", " ", (adv or "")).strip(" ；;。.")
+        for m in re.finditer(r"(###\s*.*诊断.*|诊断[:：])", normalized):
+            diag_idx = m.start()
+            break
 
-        # ---- BOILERPLATE GUARD ----
-        # If the “content” is just connective or a generic word like “报告/部分/如下”
-        TRIVIAL = {"和", "报告", "部分", "如下", "以下", "内容", "段落", "总结"}
-        def _is_trivial(x): 
-            # too short or exactly a trivial token
-            return (len(x) <= 2) or (x in TRIVIAL)
+        for m in re.finditer(r"(###\s*.*建议.*|建议[:：])", normalized):
+            adv_idx = m.start()
+            break
 
-        if _is_trivial(diag): diag = ""
-        if _is_trivial(adv):  adv  = ""
+        if diag_idx is None and adv_idx is None:
+            return None, None
 
-        # Build colon style (newline between sections or a space—both OK for metrics)
-        parts = []
-        if diag: parts.append(f"诊断：{diag}")
-        if adv:  parts.append(f"建议：{adv}")
-        return "\n".join(parts).strip()
+        diag_text = None
+        adv_text  = None
+
+        if diag_idx is not None:
+            # From '诊断' heading/start until either 建议 or end
+            end = adv_idx if (adv_idx is not None and adv_idx > diag_idx) else len(normalized)
+            diag_block = normalized[diag_idx:end]
+            # Strip header like "### 诊断" and keep the body
+            diag_block = re.sub(r"^.*?诊断[:：]?", "", diag_block, flags=re.DOTALL)
+            diag_text = diag_block.strip()
+
+        if adv_idx is not None:
+            adv_block = normalized[adv_idx:]
+            adv_block = re.sub(r"^.*?建议[:：]?", "", adv_block, flags=re.DOTALL)
+            adv_text = adv_block.strip()
+
+        return diag_text or None, adv_text or None
+
+    def _normalize_headA_to_colon(text: str) -> str:
+        """
+        Normalize various free-text / markdown / JSON styles into:
+        '诊断：... 建议：...'
+        Returns '' only if no reasonable 诊断/建议 can be found.
+        """
+
+        if not text:
+            return ""
+
+        # 1) If we already have colon style, use that directly.
+        if "诊断：" in text and "建议：" in text:
+            # Start from the first '诊断：'
+            start = text.index("诊断：")
+            norm = text[start:]
+            return norm.strip()
+
+        # 2) Try JSON-like extraction
+        diag, adv = _extract_json_diag_adv(text)
+        if diag or adv:
+            diag_part = f"诊断：{diag}" if diag else ""
+            adv_part  = f" 建议：{adv}" if adv else ""
+            return (diag_part + adv_part).strip()
+
+        # 3) Try markdown / heading style
+        diag, adv = _extract_md_diag_adv(text)
+        if diag or adv:
+            diag_part = f"诊断：{diag}" if diag else ""
+            adv_part  = f" 建议：{adv}" if adv else ""
+            return (diag_part + adv_part).strip()
+
+        # 4) Very loose fallback: look for first '诊断' and take everything after.
+        m_diag = re.search(r"诊断[:：]", text)
+        if m_diag:
+            diag_text = text[m_diag.start():].strip()
+            return diag_text
+
+        # If we got here, we truly didn't find anything usable.
+        return ""
     
     def build_src_ngram_maps(input_ids, attention_mask, tok, n=3):
         inp_id = tok.convert_tokens_to_ids("<INPUT>")
@@ -864,6 +971,14 @@ def main():
             if taken >= num_eval_batches:
                 break
             taken += 1
+
+            if args.debug and b_idx == 0:
+                ids_np  = batch["input_ids"].cpu().numpy()
+                mask_np = batch["attention_mask"].cpu().numpy()
+                for i in range(min(2, ids_np.shape[0])):
+                    real_ids = [t for t, m in zip(ids_np[i], mask_np[i]) if m == 1]
+                    txt = tok.decode(real_ids, skip_special_tokens=False)
+                    log.debug("[sanity/batch0_row%d]\n%s", i, txt)
             
             try:
                 input_ids      = batch["input_ids"].to(device)
@@ -891,6 +1006,7 @@ def main():
 
                 if args.debug:
                     log.debug(f"[debug] stop= {'single-token' if eos_arg is not None else f'sequence {adv_ids_once}'}")
+
                 # Build bad_words_ids
                 ban_tokens = [
                     "<INSTR>", "<INPUT>",
@@ -940,20 +1056,22 @@ def main():
                 # pad to equal length
                 maxL = max(len(x) for x in prompt_ids) if prompt_ids else 0
                 pad_id = tok.pad_token_id
-                prompt_ids  = [x + [pad_id] * (maxL - len(x)) for x in prompt_ids]
-                prompt_mask = [x + [0] * (maxL - len(x)) for x in prompt_mask]
+
+                # LEFT padding: pads at the front, real tokens at the end
+                prompt_ids  = [[pad_id] * (maxL - len(x)) + x for x in prompt_ids]
+                prompt_mask = [[0]      * (maxL - len(x)) + x for x in prompt_mask]
 
                 input_ids      = torch.tensor(prompt_ids, device=orig_input_ids.device, dtype=orig_input_ids.dtype)
                 attention_mask = torch.tensor(prompt_mask, device=orig_attention_mask.device, dtype=orig_attention_mask.dtype)
 
-                # (Optional) prefix-nudge into <DIAG> after </INPUT>
-                prefix_ids = tok.encode("诊断：", add_special_tokens=False)
-                if prefix_ids:
-                    B = input_ids.size(0)
-                    prefix = torch.tensor(prefix_ids, device=input_ids.device, dtype=input_ids.dtype).unsqueeze(0).repeat(B, 1)
-                    input_ids = torch.cat([input_ids, prefix], dim=1)
-                    attn_prefix = torch.ones((B, prefix.size(1)), device=attention_mask.device, dtype=attention_mask.dtype)
-                    attention_mask = torch.cat([attention_mask, attn_prefix], dim=1)
+                # # (Optional) prefix-nudge into <DIAG> after </INPUT>
+                # prefix_ids = tok.encode("<DIAG>诊断：", add_special_tokens=False)
+                # if prefix_ids:
+                #     B = input_ids.size(0)
+                #     prefix = torch.tensor(prefix_ids, device=input_ids.device, dtype=input_ids.dtype).unsqueeze(0).repeat(B, 1)
+                #     input_ids = torch.cat([input_ids, prefix], dim=1)
+                #     attn_prefix = torch.ones((B, prefix.size(1)), device=attention_mask.device, dtype=attention_mask.dtype)
+                #     attention_mask = torch.cat([attention_mask, attn_prefix], dim=1)
 
                 # HF prefers integer masks
                 attention_mask = attention_mask.long()
@@ -978,8 +1096,8 @@ def main():
                     do_sample=False,                 
                     eos_token_id=eos_arg if eos_arg is not None else None,
                     stopping_criteria=stopping_criteria,
-                    bad_words_ids=bad_words_ids,
-                    logits_processor=logits_processor,
+                    bad_words_ids=None,
+                    logits_processor=None,
                     use_cache=True,
                     return_dict_in_generate=True,
                     output_scores=False,
@@ -1033,10 +1151,10 @@ def main():
                 # post-process preds
                 decoded_raw = decoded  # keep a copy for debug
                 decoded = [_trim_after_tags(x).strip() for x in decoded]
-                decoded = [re.sub(r"\s+", " ", x).strip() for x in decoded]
                 # decoded = [_normalize_headA_to_colon(x) for x in decoded]
                 # decoded = [_keep_first_pair(x) for x in decoded]
                 # decoded = [_truncate_after_complete_pair(x) for x in decoded]
+                decoded = [re.sub(r"\s+", " ", x).strip() for x in decoded]
 
                 # Improved per-batch debug prints (show first up to 2 items of this batch)
                 if args.debug:
@@ -1047,11 +1165,17 @@ def main():
                         log.debug(f"[batch{b_idx}/i{i}] gen_only_raw: {gen_text}")
                         log.debug(f"[batch{b_idx}/i{i}] decoded_raw: {decoded_raw[i][:160]}")
                         log.debug(f"[batch{b_idx}/i{i}] decoded_norm: {decoded[i][:160]}")
-                        log.debug(f"[postproc{i}] raw→norm: {decoded_raw[i][:120]!r} -> {decoded[i][:120]!r}")
+                        # log.debug(f"[postproc{i}] raw→norm: {decoded_raw[i][:120]!r} -> {decoded[i][:120]!r}")
                     
                     # 2) NEW: show input + gold + pred
                     gold_texts  = _decode_labels_to_text(labels_text, tok)
-                    input_texts = tok.batch_decode(batch["input_ids"].tolist(), skip_special_tokens=False)
+                    ids_np  = batch["input_ids"].cpu().numpy()
+                    mask_np = batch["attention_mask"].cpu().numpy()
+                    input_texts = []
+                    for row_ids, row_mask in zip(ids_np, mask_np):
+                        real_ids = [t for t, m in zip(row_ids, row_mask) if m == 1]
+                        input_texts.append(tok.decode(real_ids, skip_special_tokens=False))
+
 
                     for i in range(show_n):
                         log.debug("\n================= EVAL DEBUG SAMPLE %d =================", i)
@@ -1243,13 +1367,43 @@ def main():
                 dynamic_ncols=True,
                 leave=True,
             )
-
+            
+            did_sanity_check = False
             for step, batch in enumerate(pbar, start=1):
                 input_ids      = batch["input_ids"].to(device)
                 attention_mask = batch["attention_mask"].to(device)
                 labels_text    = batch["labels_text"].to(device)
                 labels_struct  = batch["labels_struct"].to(device)
                 labels_eos     = batch["labels_eos"].to(device)
+
+                # ---- training-time sanity check for Head-A text labels (run once) ----
+                if args.debug and not did_sanity_check:
+                    did_sanity_check = True
+
+                    ids0      = input_ids[0].detach().cpu()
+                    mask0     = attention_mask[0].detach().cpu()
+                    prompt_L0 = int(batch["input_len"][0])  # # of non-pad tokens belonging to the prompt
+
+                    # strip pads using attention_mask
+                    padless_ids0 = [t for t, m in zip(ids0.tolist(), mask0.tolist()) if m == 1]
+
+                    # split into [prompt | target] using input_len
+                    prompt_ids0 = padless_ids0[:prompt_L0]
+                    target_ids0 = padless_ids0[prompt_L0:]
+
+                    prompt_txt0 = tok.decode(prompt_ids0, skip_special_tokens=False)
+                    target_txt0 = tok.decode(target_ids0, skip_special_tokens=False)
+
+                    # REAL leak check: DIAG/ADV tags must NOT appear in the *prompt*
+                    if "<DIAG>" in prompt_txt0 or "<ADV>" in prompt_txt0:
+                        log.error("[BUG] Head-A PROMPT leaked DIAG/ADV! This is a dataset or packing bug!")
+                        log.error(f"[prompt0]\n{prompt_txt0}")
+                        log.error(f"[target0]\n{target_txt0}")
+                        raise RuntimeError("Label leakage detected in Head-A prompt")
+
+                    log.debug(f"[train/sanity/prompt0]\n{prompt_txt0}")
+                    log.debug(f"[train/sanity/target0]\n{target_txt0}")
+                # ----------------------------------------------------------------------
 
                 with torch.amp.autocast(
                     device_type="cuda" if torch.cuda.is_available() else "cpu",
@@ -1347,25 +1501,26 @@ def main():
                         optim.step()
                     
                     # ---- Tiny probe eval callback ----
-                    EVAL_EVERY = 2  # adjust as you like
+                    if args.debug:
+                        EVAL_EVERY = 30  # adjust as you like
 
-                    if global_step % EVAL_EVERY == 0 and global_step > 0:
-                        log.info(f"[probe] Running tiny eval at global_step={global_step}...")
-                        # Make sure backbone is in eval mode for generation
-                        was_training = model.backbone.training
-                        model.backbone.eval()
-                        try:
-                            for i, ex in enumerate(PROBE_EXAMPLES):
-                                pred = tiny_generate(model.backbone, tok, ex["text"])
-                                log.info(f"[probe/{i}] {pred}")
-
-                                if looks_corrupted(pred):
-                                    log.error(f"[probe/{i}] DETECTED CORRUPTION — aborting training!")
-                                    raise SystemExit("LoRA divergence detected")
-                        finally:
-                            if was_training:
-                                model.backbone.train()
-                    # ---- End tiny probe eval ----
+                        if EVAL_EVERY > 0 and global_step % EVAL_EVERY == 0 and global_step > 0:
+                            log.info(f"[probe] Running tiny eval at global_step={global_step}...")
+                            was_training = model.backbone.training
+                            model.backbone.eval()
+                            try:
+                                for i, ex in enumerate(probe_examples):
+                                    prompt_text = ex["text"]
+                                    pred_text   = tiny_generate(model.backbone, tok, prompt_text)
+                                    log.info(f"[probe/{i}/prompt]\n{prompt_text}")
+                                    log.info(f"[probe/{i}/pred]\n{pred_text}")
+                                    if looks_corrupted(pred_text):
+                                        log.error(f"[probe/{i}] DETECTED CORRUPTION — aborting training!")
+                                        raise SystemExit("LoRA divergence detected")
+                            finally:
+                                if was_training:
+                                    model.backbone.train()
+                        # ---- End tiny probe eval ----
 
                     optim.zero_grad(set_to_none=True)
                     sched.step()
@@ -1452,6 +1607,31 @@ def main():
                 )
             except Exception as e:
                 log.warning(f"[eval] epoch {ep} skipped due to error: {e}")
+            
+            # ----- Eval on small train subset (debug only) -----
+            if args.debug and dl_train_eval is not None:
+                train_eval_res = None
+                log.info(f"Evaluation on *train subset* after epoch {ep}...")
+                try:
+                    data_loader_for_train_eval = dl_train_eval
+                    # For the small subset, just use the full loader
+                    train_eval_batches = len(data_loader_for_train_eval)
+
+                    train_eval_res = evaluate(
+                        model=model,
+                        data_loader=data_loader_for_train_eval,
+                        tok=tok,
+                        FIELD_DICT=FIELD_DICT,
+                        families={"segments", "lesion_type", "actions"},
+                        device=("cuda" if torch.cuda.is_available() else "cpu"),
+                        num_eval_batches=train_eval_batches,
+                        max_new_tokens=args.max_target,
+                        bert_lang="zh",
+                        # (optional) log to the same wandb run; you could also pass None
+                        wandb_run=wandb_run,
+                    )
+                except Exception as e:
+                    log.warning(f"[eval-train] epoch {ep} skipped due to error: {e}")
 
             # -------- Save epoch ckpt + best-by-EndoScore --------
             if args.save:
