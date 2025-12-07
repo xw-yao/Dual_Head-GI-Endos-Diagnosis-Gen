@@ -57,11 +57,30 @@ def split_diag_adv(mixed: str) -> tuple[str, str]:
     if not a: a = "无"
     return d, a
 
+# --- NEW: robustly strip leaked DIAG/ADV from 镜下所见 ----------------
+_LEAK_HEAD_PAT = re.compile(
+    r"(?:<DIAG>|<ADV>|【诊断】|诊断[:：]|【建议】|建议[:：])",
+    re.S,
+)
+
+def _strip_diag_adv_from_obs(obs: str) -> str:
+    """
+    Some datasets accidentally append诊断/建议 (or even <DIAG>/<ADV> tags)
+    to the '镜下所见' column. This removes any such tail so Head-A only sees
+    true '镜下所见' as input.
+    """
+    s = (obs or "").strip()
+    m = _LEAK_HEAD_PAT.search(s)
+    if m:
+        # keep everything before the first diagnosis/advice marker
+        return s[:m.start()].rstrip()
+    return s
+
 # ---------------- dataset ----------------
 class EndoDataset(Dataset):
     """
     Expects rows with:
-      - '镜下所见' (input text)
+      - '镜下所见' (input text; may be noisy, we strip any leaked诊断/建议)
       - '诊断/建议' (target text)
       - 'exam_type_id' ('EGD'/'Colonoscopy' or 0/1)
       - 'headB_labels' (JSON string or dict of slot->value)
@@ -93,7 +112,7 @@ class EndoDataset(Dataset):
     def _format_headA_prompt(obs: str, diag: str, adv: str) -> tuple[str, str]:
         """
         Build the instruction-style prompt/target for Head-A (text).
-        - obs: 镜下所见
+        - obs: 镜下所见 (diagnosis/advice already stripped)
         - diag: 诊断文本
         - adv: 建议文本
         Returns: (prompt_input, target_output)
@@ -124,25 +143,31 @@ class EndoDataset(Dataset):
         if self._unified:
             return self.struct_specs["ALL"]
         # Scoped: normalize then select
-        ex = self._norm_exam(exam_type)
+        ex = _norm_exam(exam_type)   # FIX: use global helper, not self._norm_exam
         if ex in self.struct_specs:
             return self.struct_specs[ex]
-        raise KeyError(f"Unknown exam_type: {exam_type!r} (normalized: {ex!r}); "
-                       f"available specs: {list(self.struct_specs.keys())}")
+        raise KeyError(
+            f"Unknown exam_type: {exam_type!r} (normalized: {ex!r}); "
+            f"available specs: {list(self.struct_specs.keys())}"
+        )
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         r = self.rows[idx]
-        raw_obs = str(r["镜下所见"]).strip()
 
-        # Split combined field into DIAG/ADV
+        # Raw 镜下所见 (may contain accidental诊断/建议 tail)
+        raw_obs = str(r["镜下所见"]).strip()
+        obs = _strip_diag_adv_from_obs(raw_obs)
+
+        # Split combined field into DIAG/ADV (from dedicated column)
         mixed = r.get("诊断/建议", "")
         diag_txt, adv_txt = split_diag_adv(mixed)
 
         # Build prompt/target
         if self.use_instruct:
-            inp_text, tgt_text = self._format_headA_prompt(raw_obs, diag_txt, adv_txt)
+            inp_text, tgt_text = self._format_headA_prompt(obs, diag_txt, adv_txt)
         else:
-            inp_text = raw_obs
+            # plain LM mode: input is just镜下所见, target is tagged DIAG/ADV
+            inp_text = obs
             tgt_text = f"<DIAG>诊断：{diag_txt}</DIAG> <ADV>建议：{adv_txt}</ADV>"
 
         # Tokenize (no padding)
