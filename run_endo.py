@@ -10,9 +10,14 @@ from typing import Optional, Dict, List, Tuple
 from dataclasses import asdict
 
 import torch
+import torch.distributed as dist
+import deepspeed
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data.distributed import DistributedSampler
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_scheduler, GenerationConfig, StoppingCriteriaList
-from transformers.generation.logits_process import LogitsProcessorList
+from transformers.utils import logging as hf_logging
+from transformers.generation.logits_process import LogitsProcessorList, NoRepeatNGramLogitsProcessor
 from peft import PeftModel, PeftConfig, LoraConfig, get_peft_model
 
 # local imports (your package)
@@ -135,6 +140,29 @@ def parse_args():
     # debug
     ap.add_argument("--debug", action="store_true",
                     help="Enable verbose debug logging")
+    
+    # DDP / deepspeed
+    ap.add_argument(
+       "--distributed",
+       action="store_true",
+       help="Use DistributedDataParallel (torchrun) for multi-GPU training.")
+    
+    ap.add_argument(
+        "--deepspeed",
+        type=str,
+        default="",
+        help=(
+            "Path to a DeepSpeed JSON config. "
+            "If set (non-empty), use DeepSpeed engine instead of plain DDP."
+        ),
+    )
+
+    ap.add_argument(
+        "--local_rank",
+        type=int,
+        default=-1,
+        help="Local rank passed by DeepSpeed/torchrun (ignored in manual device setup).",
+    )
 
     return ap.parse_args()
 
@@ -185,11 +213,45 @@ def init_wandb(args, config_dict):
 def main():
     args = parse_args()
 
+    use_deepspeed = bool(args.deepspeed)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    # Only use DDP when explicitly requested AND not using DeepSpeed
+    use_ddp = args.distributed and world_size > 1 and (not use_deepspeed)
+    is_main_process = (rank == 0)
+
+    log_level = logging.INFO
+    
     logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
+        level=log_level,
+        format=f"[rank {rank}] %(asctime)s [%(levelname)s] %(message)s",
     )
     log = logging.getLogger(__name__)
+
+    if is_main_process:
+        hf_logging.set_verbosity_info()
+    else:
+        hf_logging.set_verbosity_error()
+
+    if not is_main_process:
+        logging.getLogger().setLevel(logging.ERROR)
+
+    log.info(
+        f"[dist] use_ddp={use_ddp} use_deepspeed={use_deepspeed} "
+        f"world_size={world_size} rank={rank} local_rank={local_rank}"
+    )
+
+    if use_ddp:
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(
+            backend=backend,
+            rank=rank,
+            world_size=world_size,
+        )
+        log.info(f"[ddp] init_process_group: backend={backend}, rank={rank}, world_size={world_size}")
+
 
     # # ---- Sanity: test mode must load a checkpoint / adapter ----
     # if args.mode == "test" and not args.resume:
@@ -198,7 +260,7 @@ def main():
     #         "(for full model .pt) or a LoRA adapter directory (with --lora)."
     #     )
 
-    set_seed(args.seed)
+    set_seed(args.seed + rank if use_ddp else args.seed)
     if args.save:
         os.makedirs(args.save_dir, exist_ok=True)
 
@@ -280,6 +342,7 @@ def main():
     # -------- Datasets & Dataloaders --------
     # -------- Train + Eval Datasets & Loaders --------
     if args.mode == 'train':
+        train_sampler = None
         ds_train = EndoDataset(
             train_rows, tok, specs,
             max_input=args.max_input,
@@ -293,10 +356,21 @@ def main():
             use_instruct=args.prompt,
         )
 
+        if use_ddp:
+            train_sampler = DistributedSampler(
+                ds_train,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+            )
+        else:
+            train_sampler = None
+
         dl_train = DataLoader(
             ds_train,
             batch_size=args.batch_size,
-            shuffle=True,
+            shuffle=(train_sampler is None),
+            sampler=train_sampler,
             num_workers=0,
             collate_fn=collate_fn,
         )
@@ -310,7 +384,7 @@ def main():
         ds_for_checks = ds_train
         
         # ---- sanity: inspect raw EndoDataset input text ----
-        if args.debug:
+        if args.debug and is_main_process:
             ex0 = ds_for_checks[0]
             ids_ds  = ex0["input_ids"]
             mask_ds = ex0["attention_mask"]
@@ -321,7 +395,7 @@ def main():
 
             # split prompt | target
             prompt_ids_ds = padless_ids_ds[:L_ds]
-            target_ids_ds = padless_ids_ds[L_ds:]
+            target_ids_ds = padless_ids_ds[L_ds:] 
 
             prompt_txt = tok.decode(prompt_ids_ds, skip_special_tokens=False)
             target_txt = tok.decode(target_ids_ds, skip_special_tokens=False)
@@ -329,30 +403,29 @@ def main():
             log.info(f"[sanity/ds_prompt_row0]\n{prompt_txt}")
             log.info(f"[sanity/ds_target_row0]\n{target_txt}")
 
-        # small subset of train rows for eval-on-train
-        if args.debug:
-            dl_train_eval = None          
-            train_eval_rows = train_rows[:min(256, len(train_rows))]
-            ds_train_eval = EndoDataset(
-                train_eval_rows, tok, specs,
-                max_input=args.max_input,
-                max_target=args.max_target,
-                use_instruct=args.prompt,
-            )
-            dl_train_eval = DataLoader(
-                ds_train_eval,
-                batch_size=args.batch_size,
-                shuffle=False,
-                num_workers=0,
-                collate_fn=collate_fn,
-            )
-        else:
-            dl_train_eval = None
+        # # small subset of train rows for eval-on-train
+        # if args.debug:
+        #     dl_train_eval = None          
+        #     train_eval_rows = train_rows[:min(256, len(train_rows))]
+        #     ds_train_eval = EndoDataset(
+        #         train_eval_rows, tok, specs,
+        #         max_input=args.max_input,
+        #         max_target=args.max_target,
+        #         use_instruct=args.prompt,
+        #     )
+        #     dl_train_eval = DataLoader(
+        #         ds_train_eval,
+        #         batch_size=args.batch_size,
+        #         shuffle=False,
+        #         num_workers=0,
+        #         collate_fn=collate_fn,
+        #     )
+        # else:
+        #     dl_train_eval = None
         
-        # right after you create ds_eval / eval_rows
-        if args.debug:
+        if args.debug and is_main_process:
             probe_examples = []
-            for j in range(3):
+            for j in range(2):
                 r = eval_rows[j]
                 obs = str(r["镜下所见"]).strip()
                 # Build the same style prompt as training
@@ -541,8 +614,27 @@ def main():
         tok.save_pretrained(os.path.join(args.save_dir, "tokenizer"))
         log.info(f"[save] tokenizer with vocab_size={len(tok)} saved to {args.save_dir}/tokenizer")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda", local_rank)
+    else:
+        device = torch.device("cpu")
+
+
     model.to(device)
+
+    # Keep a handle to the underlying module for eval / saving
+    base_model = model
+    train_model = model
+
+    if use_ddp and args.mode == "train":
+        # Wrap ONLY for training; eval will use base_model on rank 0
+        train_model = DDP(
+            model,
+            device_ids=[device.index] if (device.type == "cuda" and device.index is not None) else None,
+            output_device=device.index if (device.type == "cuda" and device.index is not None) else None,
+            find_unused_parameters=False,
+        )
+        log.info(f"[ddp] Wrapped model in DDP on device {device}")
 
     # ---- Evaluation  -----------------
     def _slice_prompt(ids_row, mask_row, prompt_len_tokens=None, *, tok=None):
@@ -625,6 +717,23 @@ def main():
         if m:
             return s[:m.start()].strip()
         return s
+    
+    def _extract_diag_adv(raw: str) -> str:
+        text = raw.replace("\n", " ")
+        # strip markdown markers
+        text = re.sub(r"#+", "", text)
+        text = text.replace("> ", " ")
+
+        m_diag = re.search(r"诊断[:：]\s*(.*?)(?=建议[:：]|$)", text, flags=re.S)
+        m_adv  = re.search(r"建议[:：]\s*(.*)$", text, flags=re.S)
+
+        if not m_diag and not m_adv:
+            return ""  # or None
+
+        diag = m_diag.group(1).strip() if m_diag else ""
+        adv  = m_adv.group(1).strip() if m_adv else ""
+
+        return f"诊断：{diag} 建议：{adv}".strip()
 
     # --- Light post-processing: cut echo and trailing tags ---
     def _trim_after_tags(p: str) -> str:
@@ -963,11 +1072,12 @@ def main():
             desc="Eval",
             dynamic_ncols=True,
             leave=True,
+            disable=not is_main_process,
         )
 
         for b_idx, batch in enumerate(pbar):
             if args.debug:
-                log.debug(f"[eval] batch {b_idx+1}/{len(data_loader)} …")
+                log.info(f"[eval] batch {b_idx+1}/{len(data_loader)} …")
             if taken >= num_eval_batches:
                 break
             taken += 1
@@ -978,7 +1088,7 @@ def main():
                 for i in range(min(2, ids_np.shape[0])):
                     real_ids = [t for t, m in zip(ids_np[i], mask_np[i]) if m == 1]
                     txt = tok.decode(real_ids, skip_special_tokens=False)
-                    log.debug("[sanity/batch0_row%d]\n%s", i, txt)
+                    log.info("[sanity/batch0_row%d]\n%s", i, txt)
             
             try:
                 input_ids      = batch["input_ids"].to(device)
@@ -989,12 +1099,12 @@ def main():
                 # --- sanity check: left padding lengths ---
                 in_lens = attention_mask.sum(dim=1)
                 if args.debug and b_idx == 0:
-                    log.debug(f"[debug] attention_mask.sum(1): {in_lens.tolist()}")
-                    log.debug(f"[debug] batch['input_len']: {batch['input_len'].tolist()}")
+                    log.info(f"[debug] attention_mask.sum(1): {in_lens.tolist()}")
+                    log.info(f"[debug] batch['input_len']: {batch['input_len'].tolist()}")
 
                     # Optional: also show target lengths derived from labels
                     tgt_lens = (labels_text != PAD_IGNORE).sum(dim=1)
-                    log.debug(f"[debug] target_len: {tgt_lens.tolist()}")
+                    log.info(f"[debug] target_len: {tgt_lens.tolist()}")
 
                 # Head-A generation
                 # Encode </ADV> once
@@ -1005,15 +1115,14 @@ def main():
                 stopping_criteria = None if eos_arg is not None else StoppingCriteriaList([StopOnAnySequence([adv_ids_once])])
 
                 if args.debug:
-                    log.debug(f"[debug] stop= {'single-token' if eos_arg is not None else f'sequence {adv_ids_once}'}")
+                    log.info(f"[debug] stop= {'single-token' if eos_arg is not None else f'sequence {adv_ids_once}'}")
 
                 # Build bad_words_ids
                 ban_tokens = [
-                    "<INSTR>", "<INPUT>",
-                    "<DIAG>", "</DIAG>", "<ADV>", "</ADV>",
-                    "<|im_start|>", "<|im_end|>",
-                    "<tool_response>", "<tool_call>",
-                    "<think>", "</think>"
+                    "<|im_start|>",
+                    "<|im_end|>",
+                    "<tool_call>",
+                    "&nbsp;", "&Anbsp;", "&Bsquo;",
                 ]
                 _bwi = []
                 for t in ban_tokens:
@@ -1081,11 +1190,11 @@ def main():
                 # --- Optional sanity print ---
                 if args.debug and b_idx == 0:
                     num_keys = [len(m) for m in src_maps]
-                    log.debug(f"[copy-penalty] ngram_keys_per_row={num_keys} (n=3)")
-                    log.debug(f"[debug] '</ADV>' tokenized to {adv_ids_once}")  
+                    log.info(f"[copy-penalty] ngram_keys_per_row={num_keys} (n=3)")
+                    log.info(f"[debug] '</ADV>' tokenized to {adv_ids_once}")  
 
                 logits_processor = LogitsProcessorList([
-                    CopyNgramPenalty(src_maps, n=3, penalty=0.8),  
+                    NoRepeatNGramLogitsProcessor(3),  
                 ])
 
                 gen_out = model.backbone.generate(
@@ -1096,13 +1205,13 @@ def main():
                     do_sample=False,                 
                     eos_token_id=eos_arg if eos_arg is not None else None,
                     stopping_criteria=stopping_criteria,
-                    bad_words_ids=None,
-                    logits_processor=None,
+                    bad_words_ids=bad_words_ids,
+                    logits_processor=logits_processor,
                     use_cache=True,
                     return_dict_in_generate=True,
                     output_scores=False,
-                    no_repeat_ngram_size=8,
-                    repetition_penalty=1.15,
+                    # no_repeat_ngram_size=8,
+                    # repetition_penalty=1.15,
                 )
 
                 # Slice generated-only per row
@@ -1139,8 +1248,8 @@ def main():
 
                 # --- sanity prints ---
                 if args.debug:
-                    log.debug(f"[debug] prefix_len: {prefix_len} gen_total: {sequences.size(1)}")
-                    log.debug(f"[debug] new_len: {new_lens}")
+                    log.info(f"[debug] prefix_len: {prefix_len} gen_total: {sequences.size(1)}")
+                    log.info(f"[debug] new_len: {new_lens}")
                 if all(l == 0 for l in new_lens):
                     log.warning("[warn] zero-length generations — check stop condition and prefix slicing")
 
@@ -1151,23 +1260,32 @@ def main():
                 # post-process preds
                 decoded_raw = decoded  # keep a copy for debug
                 decoded = [_trim_after_tags(x).strip() for x in decoded]
+
+                _processed = []
+                for x in decoded:
+                    y = _extract_diag_adv(x)
+                    # fallback: if extractor fails completely, keep original
+                    _processed.append(y if y else x)
+                decoded = _processed
+
                 # decoded = [_normalize_headA_to_colon(x) for x in decoded]
                 # decoded = [_keep_first_pair(x) for x in decoded]
                 # decoded = [_truncate_after_complete_pair(x) for x in decoded]
                 decoded = [re.sub(r"\s+", " ", x).strip() for x in decoded]
 
                 # Improved per-batch debug prints (show first up to 2 items of this batch)
-                if args.debug:
+                DEBUG_EVAL_BATCH_EVERY = 32  # only dump for every 32nd eval batch
+                if args.debug and (b_idx % DEBUG_EVAL_BATCH_EVERY == 0):
                     show_n = min(2, len(decoded), len(gen_only_list))
-                    # 1) per-batch debug
+
+                    # 1) per-batch token-level / intermediate views
                     for i in range(show_n):
                         gen_text = tok.decode(gen_only_list[i].tolist(), skip_special_tokens=True)[:160]
-                        log.debug(f"[batch{b_idx}/i{i}] gen_only_raw: {gen_text}")
-                        log.debug(f"[batch{b_idx}/i{i}] decoded_raw: {decoded_raw[i][:160]}")
-                        log.debug(f"[batch{b_idx}/i{i}] decoded_norm: {decoded[i][:160]}")
-                        # log.debug(f"[postproc{i}] raw→norm: {decoded_raw[i][:120]!r} -> {decoded[i][:120]!r}")
-                    
-                    # 2) NEW: show input + gold + pred
+                        log.info(f"[batch{b_idx}/i{i}] gen_only_raw: {gen_text}")
+                        log.info(f"[batch{b_idx}/i{i}] decoded_raw: {decoded_raw[i][:160]}")
+                        log.info(f"[batch{b_idx}/i{i}] decoded_norm: {decoded[i][:160]}")
+
+                    # 2) Input + gold + pred views
                     gold_texts  = _decode_labels_to_text(labels_text, tok)
                     ids_np  = batch["input_ids"].cpu().numpy()
                     mask_np = batch["attention_mask"].cpu().numpy()
@@ -1176,13 +1294,12 @@ def main():
                         real_ids = [t for t, m in zip(row_ids, row_mask) if m == 1]
                         input_texts.append(tok.decode(real_ids, skip_special_tokens=False))
 
-
                     for i in range(show_n):
-                        log.debug("\n================= EVAL DEBUG SAMPLE %d =================", i)
-                        log.debug("[INPUT]: %r", input_texts[i][:400])
-                        log.debug("[GOLD ]: %r", gold_texts[i])
-                        log.debug("[PRED ]: %r", decoded[i])
-                        log.debug("[RAW  ]: %r", decoded_raw[i])
+                        log.info("\n================= EVAL DEBUG SAMPLE %d =================", i)
+                        log.info("[INPUT]: %r", input_texts[i][:400])
+                        log.info("[GOLD]: %r", gold_texts[i])
+                        log.info("[PRED]: %r", decoded[i])
+                        log.info("[RAW]: %r", decoded_raw[i])
 
                 # Store for metrics
                 if decoded:
@@ -1190,12 +1307,13 @@ def main():
                     refs_text_batch = [re.sub(r"\s+", " ", r.strip()) for r in refs_raw]
                     refs_text.extend(refs_text_batch)                  
                     preds_text.extend(decoded)
-
-                    if args.debug:
-                        log.debug(f"[trimmed0]: {decoded[0][:200]}")
-                        # Optional debug — only print once (batch 0)
-                        if b_idx == 0:
-                            log.debug(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
+                    
+                    # # post-processing debug
+                    # if args.debug:
+                    #     log.info(f"[trimmed0]: {decoded[0][:200]}")
+                    #     # Optional debug — only print once (batch 0)
+                    #     if b_idx == 0:
+                    #         log.info(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
 
                 # Head-B forward pass (logits)
                 lm_logits, struct_logits, eos_logits = model(input_ids=orig_input_ids, attention_mask=orig_attention_mask)
@@ -1240,11 +1358,11 @@ def main():
             yA = np.zeros((0, 0), dtype=bool)
             yB = np.zeros((0, 0), dtype=bool)
         
-        # --- Debug: print first few decoded samples ---
-        if args.debug:
-            for i in range(min(2, len(preds_text))):
-                log.debug(f"[pred{i}] {repr(preds_text[i])}")
-                log.debug(f"[ref {i}] {repr(refs_text[i])}")
+        # # --- Debug: print first few decoded samples ---
+        # if args.debug:
+        #     for i in range(min(2, len(preds_text))):
+        #         log.info(f"[pred{i}] {repr(preds_text[i])}")
+        #         log.info(f"[ref {i}] {repr(refs_text[i])}")
 
         # 5) Compute metrics
         rougeL = rouge_l_char_corpus(preds_text, refs_text)
@@ -1300,22 +1418,60 @@ def main():
         }
     
     if args.mode == "train":
-        # -------- Optimizer / Scheduler --------
-        optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        # -------- Optimizer / Scheduler / Engine --------
+
+        if use_deepspeed:
+            if not args.deepspeed:
+                raise ValueError("use_deepspeed=True but --deepspeed path is empty.")
+
+            # Trainable parameters only
+            parameters = [p for p in model.parameters() if p.requires_grad]
+
+            optim = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
+
+            # Load DeepSpeed config JSON
+            with open(args.deepspeed, "r") as f:
+                ds_config = json.load(f)
+
+            model_engine, optim, _, _ = deepspeed.initialize(
+                model=model,
+                optimizer=optim,
+                model_parameters=parameters,
+                config=ds_config,
+            )
+            train_model = model_engine
+            log.info("[deepspeed] Engine initialized.")
+
+        else:
+            # Plain / DDP path
+            optim = torch.optim.AdamW(train_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
         steps_per_epoch = max(1, math.ceil(len(ds_train) / args.batch_size))
         total_steps = args.epochs * steps_per_epoch // max(1, args.accum_steps)
 
-        sched = get_scheduler(
-            name=args.scheduler,
-            optimizer=optim,
-            num_warmup_steps=args.warmup_steps,
-            num_training_steps=total_steps,
+        if use_deepspeed:
+            # Let DeepSpeed handle LR scheduling (or keep LR constant).
+            sched = None
+        else:
+            sched = get_scheduler(
+                name=args.scheduler,
+                optimizer=optim,
+                num_warmup_steps=args.warmup_steps,
+                num_training_steps=total_steps,
+            )
+
+        use_autocast = (args.fp16 or args.bf16) and (not use_deepspeed)
+        autocast_dtype = (
+            torch.bfloat16 if args.bf16 else
+            (torch.float16 if args.fp16 else None)
         )
 
-        use_autocast = args.fp16 or args.bf16
-        autocast_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else None)
-        scaler = torch.amp.GradScaler(enabled=args.fp16 and torch.cuda.is_available())
+        # When using DeepSpeed, let it handle scaling / precision; disable GradScaler.
+        if use_deepspeed:
+            scaler = torch.amp.GradScaler(enabled=False)
+        else:
+            scaler = torch.amp.GradScaler(enabled=args.fp16 and torch.cuda.is_available())
+
         
         eos_mask = make_eos_family_mask(spec, {"segment","lesion_type","actions"})
         log.info(f"EOS keep sum = {int(eos_mask.sum().item())} / {len(spec.slots)}")
@@ -1330,7 +1486,7 @@ def main():
             with open(train_cfg_path, "w") as f:
                 json.dump(cfg_to_save, f, ensure_ascii=False, indent=2)
 
-        wandb_run = init_wandb(args, cfg_to_save)
+        wandb_run = init_wandb(args, cfg_to_save) if is_main_process else None
         if wandb_run is not None:
             wandb.config.update({"vocab_size": len(tok), 
                                 "num_samples": len(ds_train),
@@ -1354,7 +1510,9 @@ def main():
         did_shape_assert = False
 
         for ep in range(1, args.epochs + 1):
-            model.train()
+            train_model.train()
+            if use_ddp and train_sampler is not None:
+                train_sampler.set_epoch(ep)
             running = {"L_total": 0.0, "L_text": 0.0, "L_struct": 0.0, "L_eos": 0.0}
             accum_count = 0
             step_start = time.time()
@@ -1366,6 +1524,7 @@ def main():
                 desc=f"Train ep{ep}",
                 dynamic_ncols=True,
                 leave=True,
+                disable=not is_main_process,
             )
             
             did_sanity_check = False
@@ -1401,8 +1560,8 @@ def main():
                         log.error(f"[target0]\n{target_txt0}")
                         raise RuntimeError("Label leakage detected in Head-A prompt")
 
-                    log.debug(f"[train/sanity/prompt0]\n{prompt_txt0}")
-                    log.debug(f"[train/sanity/target0]\n{target_txt0}")
+                    log.info(f"[train/sanity/prompt0]\n{prompt_txt0}")
+                    log.info(f"[train/sanity/target0]\n{target_txt0}")
                 # ----------------------------------------------------------------------
 
                 with torch.amp.autocast(
@@ -1410,7 +1569,7 @@ def main():
                     dtype=autocast_dtype,
                     enabled=use_autocast,
                 ):
-                    lm_logits, struct_logits, eos_logits = model(
+                    lm_logits, struct_logits, eos_logits = train_model(
                         input_ids=input_ids,
                         attention_mask=attention_mask
                     )
@@ -1425,7 +1584,10 @@ def main():
                     # ---- non-finite loss guard (every batch) ----
                     if not torch.isfinite(loss):
                         log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
-                        optim.zero_grad(set_to_none=True)
+                        if use_deepspeed:
+                            train_model.zero_grad()
+                        else:
+                            optim.zero_grad(set_to_none=True)
                         continue
 
                     # Optional visibility into LM targets
@@ -1437,7 +1599,10 @@ def main():
                     # Skip non-finite losses (defensive during debugging)
                     if not torch.isfinite(torch.as_tensor(parts["L_total"])):
                         log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
-                        optim.zero_grad(set_to_none=True)
+                        if use_deepspeed:
+                            train_model.zero_grad()
+                        else:
+                            optim.zero_grad(set_to_none=True)
                         continue
 
                     # ---- one-time diagnostics & shape sanity ----
@@ -1475,33 +1640,50 @@ def main():
 
                         did_shape_assert = True
 
-                # scale for accumulation
+                # ---- backward & accumulation ----
                 loss = loss / max(1, args.accum_steps)
-                if scaler.is_enabled():
-                    scaler.scale(loss).backward()
+
+                if use_deepspeed:
+                    # DeepSpeed handles backward/step; no GradScaler here.
+                    train_model.backward(loss)
                 else:
-                    loss.backward()
+                    if scaler.is_enabled():
+                        scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
 
                 accum_count += 1
                 grad_norm = None  # will log on optimizer step
                 did_step = False
 
                 if accum_count >= args.accum_steps:
-                    if args.grad_clip and args.grad_clip > 0:
-                        if scaler.is_enabled():
-                            scaler.unscale_(optim)
-                        # Capture grad norm via clip helper (returns total norm)
-                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()
-                        if wandb_run is not None:
-                            wandb.log({"train/grad_norm": float(grad_norm)}, step=global_step)
-                    if scaler.is_enabled():
-                        scaler.step(optim)
-                        scaler.update()
+                    if use_deepspeed:
+                        # Gradient clipping is typically configured in the DeepSpeed config.
+                        # If you want, you can also call: train_model.clip_grad_norm(args.grad_clip)
+                        train_model.step()
+                        train_model.zero_grad()
                     else:
-                        optim.step()
-                    
+                        if args.grad_clip and args.grad_clip > 0:
+                            if scaler.is_enabled():
+                                scaler.unscale_(optim)
+                            # Capture grad norm via clip helper (returns total norm)
+                            grad_norm = torch.nn.utils.clip_grad_norm_(
+                                train_model.parameters(), args.grad_clip
+                            ).item()
+                            if wandb_run is not None:
+                                wandb.log({"train/grad_norm": float(grad_norm)}, step=global_step)
+
+                        if scaler.is_enabled():
+                            scaler.step(optim)
+                            scaler.update()
+                        else:
+                            optim.step()
+
+                        # Non-DeepSpeed path: always zero grads here
+                        optim.zero_grad(set_to_none=True)
+
                     # ---- Tiny probe eval callback ----
-                    if args.debug:
+                    if args.debug and is_main_process:
                         EVAL_EVERY = 30  # adjust as you like
 
                         if EVAL_EVERY > 0 and global_step % EVAL_EVERY == 0 and global_step > 0:
@@ -1520,10 +1702,11 @@ def main():
                             finally:
                                 if was_training:
                                     model.backbone.train()
-                        # ---- End tiny probe eval ----
+                    # ---- End tiny probe eval ----
 
-                    optim.zero_grad(set_to_none=True)
-                    sched.step()
+                    if not use_deepspeed and sched is not None:
+                        sched.step()
+
                     accum_count = 0
                     global_step += 1
                     did_step = True
@@ -1564,6 +1747,15 @@ def main():
                     })
 
                     if wandb_run is not None:
+                        if use_deepspeed:
+                            # DeepSpeed engine tracks LR internally
+                            try:
+                                current_lr = train_model.get_lr()[0]
+                            except Exception:
+                                current_lr = optim.param_groups[0]["lr"]
+                        else:
+                            current_lr = optim.param_groups[0]["lr"]
+                            
                         log_dict = {
                             "train/L_total": avg_L_total,
                             "train/L_text": avg_L_text,
@@ -1585,63 +1777,66 @@ def main():
             log.info("Done train!")
 
             # ----- Eval after this epoch -----
-            log.info(f"Evaluation on eval split after epoch {ep}...")
             eval_res = None
-            try:
-                data_loader_for_eval = dl_eval
-                eval_batches = args.num_eval_batches
-                if eval_batches <= 0:
-                    eval_batches = len(data_loader_for_eval)
-
-                eval_res = evaluate(
-                    model=model,
-                    data_loader=data_loader_for_eval,
-                    tok=tok,
-                    FIELD_DICT=FIELD_DICT,
-                    families={"segments","lesion_type","actions"},
-                    device=("cuda" if torch.cuda.is_available() else "cpu"),
-                    num_eval_batches=eval_batches,
-                    max_new_tokens=args.max_target,
-                    bert_lang="zh",
-                    wandb_run=wandb_run,
-                )
-            except Exception as e:
-                log.warning(f"[eval] epoch {ep} skipped due to error: {e}")
-            
-            # ----- Eval on small train subset (debug only) -----
-            if args.debug and dl_train_eval is not None:
-                train_eval_res = None
-                log.info(f"Evaluation on *train subset* after epoch {ep}...")
+            if is_main_process:
+                log.info(f"Evaluation on eval split after epoch {ep}...")
                 try:
-                    data_loader_for_train_eval = dl_train_eval
-                    # For the small subset, just use the full loader
-                    train_eval_batches = len(data_loader_for_train_eval)
+                    data_loader_for_eval = dl_eval
+                    eval_batches = args.num_eval_batches
+                    if eval_batches <= 0:
+                        eval_batches = len(data_loader_for_eval)
 
-                    train_eval_res = evaluate(
-                        model=model,
-                        data_loader=data_loader_for_train_eval,
+                    # use the underlying (non-DDP) module for eval
+                    eval_res = evaluate(
+                        model=base_model,
+                        data_loader=data_loader_for_eval,
                         tok=tok,
                         FIELD_DICT=FIELD_DICT,
-                        families={"segments", "lesion_type", "actions"},
+                        families={"segments","lesion_type","actions"},
                         device=("cuda" if torch.cuda.is_available() else "cpu"),
-                        num_eval_batches=train_eval_batches,
+                        num_eval_batches=eval_batches,
                         max_new_tokens=args.max_target,
                         bert_lang="zh",
-                        # (optional) log to the same wandb run; you could also pass None
                         wandb_run=wandb_run,
                     )
                 except Exception as e:
-                    log.warning(f"[eval-train] epoch {ep} skipped due to error: {e}")
+                    if is_main_process:
+                        log.warning(f"[eval] epoch {ep} skipped due to error: {e}")
+            
+            # # ----- Eval on small train subset (debug only) -----
+            # if is_main_process and args.debug and dl_train_eval is not None:
+            #     train_eval_res = None
+            #     log.info(f"Evaluation on *train subset* after epoch {ep}...")
+            #     try:
+            #         data_loader_for_train_eval = dl_train_eval
+            #         # For the small subset, just use the full loader
+            #         train_eval_batches = len(data_loader_for_train_eval)
 
-            # -------- Save epoch ckpt + best-by-EndoScore --------
-            if args.save:
+            #         train_eval_res = evaluate(
+            #             model=base_model,
+            #             data_loader=data_loader_for_train_eval,
+            #             tok=tok,
+            #             FIELD_DICT=FIELD_DICT,
+            #             families={"segments", "lesion_type", "actions"},
+            #             device=("cuda" if torch.cuda.is_available() else "cpu"),
+            #             num_eval_batches=train_eval_batches,
+            #             max_new_tokens=args.max_target,
+            #             bert_lang="zh",
+            #             # (optional) log to the same wandb run; you could also pass None
+            #             wandb_run=wandb_run,
+            #         )
+            #     except Exception as e:
+            #         log.warning(f"[eval-train] epoch {ep} skipped due to error: {e}")
+
+            # -------- Save epoch ckpt + best-by-EndoScore (rank 0 only) --------
+            if args.save and is_main_process:
                 # Per-epoch save
                 if args.lora:
                     # Save ONLY the LoRA adapter (small) from the backbone
                     adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
                     os.makedirs(adapter_dir, exist_ok=True)
 
-                    model.backbone.save_pretrained(adapter_dir)
+                    base_model.backbone.save_pretrained(adapter_dir)
 
                     # Add a tiny meta file with run-specific info (handy when resuming)
                     try:
@@ -1667,7 +1862,7 @@ def main():
                             best_epoch = ep
                             best_dir = os.path.join(args.save_dir, "best_lora")
                             os.makedirs(best_dir, exist_ok=True)
-                            model.backbone.save_pretrained(best_dir)
+                            base_model.backbone.save_pretrained(best_dir)
                             try:
                                 with open(os.path.join(best_dir, "meta.json"), "w") as f:
                                     json.dump(
@@ -1694,7 +1889,7 @@ def main():
                     ckpt_path = os.path.join(args.save_dir, f"epoch{ep}.pt")
                     torch.save(
                         {
-                            "model": model.state_dict(),
+                            "model": base_model.state_dict(),
                             "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
                             "epoch": ep,
                             "global_step": global_step,
@@ -1714,7 +1909,7 @@ def main():
                             best_path = os.path.join(args.save_dir, "best.pt")
                             torch.save(
                                 {
-                                    "model": model.state_dict(),
+                                    "model": base_model.state_dict(),
                                     "spec_kind": ("ALL" if args.unified_spec else args.exam_type),
                                     "epoch": ep,
                                     "global_step": global_step,
@@ -1729,9 +1924,10 @@ def main():
                                     step=global_step,
                                 )
             else:
-                log.info(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
-                if wandb_run is not None:
-                    wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
+                if is_main_process:
+                    log.info(f"[skip-save] Epoch {ep}: checkpoints disabled (--save False)")
+                    if wandb_run is not None:
+                        wandb.log({"ckpt_skipped": True, "epoch": ep}, step=global_step)
 
         # end for ep in ...
         log.info("Training + per-epoch eval finished.")
@@ -1740,43 +1936,45 @@ def main():
     
     else: # args.mode == "test"
         # ---------- Test-only mode ----------
-        log.info("Test mode: skipping training and running evaluation on test split only.")
+        if is_main_process:
+            log.info("Test mode: skipping training and running evaluation on test split only.")
 
-        # You can still init wandb for test if you want metrics logged; for now, keep it simple:
-        wandb_run = None
+            wandb_run = None
 
-        test_batches = args.num_eval_batches
-        if test_batches <= 0:
-            test_batches = len(dl_test)
+            test_batches = args.num_eval_batches
+            if test_batches <= 0:
+                test_batches = len(dl_test)
+            res = evaluate(
+                model=base_model,
+                data_loader=dl_test,
+                tok=tok,
+                FIELD_DICT=FIELD_DICT,
+                families={"segments","lesion_type","actions"},
+                device=("cuda" if torch.cuda.is_available() else "cpu"),
+                num_eval_batches=test_batches,
+                max_new_tokens=args.max_target,
+                bert_lang="zh",
+                wandb_run=wandb_run,
+            )
 
-        res = evaluate(
-            model=model,
-            data_loader=dl_test,
-            tok=tok,
-            FIELD_DICT=FIELD_DICT,
-            families={"segments","lesion_type","actions"},
-            device=("cuda" if torch.cuda.is_available() else "cpu"),
-            num_eval_batches=test_batches,
-            max_new_tokens=args.max_target,
-            bert_lang="zh",
-            wandb_run=wandb_run,
-        )
+            preds = res.get("preds_text", [])
+            refs  = res.get("refs_text", [])
 
-        preds = res.get("preds_text", [])
-        refs  = res.get("refs_text", [])
+            # Export to CSV for manual inspection / comparison
+            rows_out = []
+            for i, (p, r) in enumerate(zip(preds, refs)):
+                rows_out.append({
+                    "idx": i,
+                    "pred_text": p,
+                    "ref_text": r,
+                })
+            df_out = pd.DataFrame(rows_out)
+            df_out.to_csv(args.test_output, index=False, encoding="utf-8-sig")
 
-        # Export to CSV for manual inspection / comparison
-        rows_out = []
-        for i, (p, r) in enumerate(zip(preds, refs)):
-            rows_out.append({
-                "idx": i,
-                "pred_text": p,
-                "ref_text": r,
-            })
-        df_out = pd.DataFrame(rows_out)
-        df_out.to_csv(args.test_output, index=False, encoding="utf-8-sig")
-
-        log.info(f"[test] wrote {len(rows_out)} rows to {args.test_output}")
+            log.info(f"[test] wrote {len(rows_out)} rows to {args.test_output}")
+    
+    if use_ddp and dist.is_initialized():
+        dist.destroy_process_group()  
 
 if __name__ == "__main__":
     main()
