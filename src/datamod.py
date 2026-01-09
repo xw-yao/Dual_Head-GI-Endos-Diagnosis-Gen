@@ -2,6 +2,7 @@
 
 import json, torch
 import re, unicodedata
+import inspect
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 from typing import Dict, Any, Optional, List
@@ -33,11 +34,7 @@ def _norm_exam(exam_val) -> Optional[str]:
         return "EGD"
     if s in {"colonoscopy", "1"}:
         return "Colonoscopy"
-    # If already one of the allowed keys (case-sensitive), return as-is
-    if s == "egd":
-        return "EGD"
-    if s == "colonoscopy":
-        return "Colonoscopy"
+    
     return None
 
 def _union_classes(slot: str) -> List[str]:
@@ -76,6 +73,57 @@ def _strip_diag_adv_from_obs(obs: str) -> str:
         return s[:m.start()].rstrip()
     return s
 
+def _supports_apply_chat_template(tok) -> bool:
+    return hasattr(tok, "apply_chat_template")
+
+def _apply_chat(tok, messages, *, add_generation_prompt: bool, disable_thinking: bool, tokenize: bool):
+    fn = tok.apply_chat_template
+    try:
+        sig = inspect.signature(fn)
+    except Exception:
+        sig = None
+
+    kw = {}
+    if sig is not None:
+        if "tokenize" in sig.parameters:
+            kw["tokenize"] = tokenize
+        if "add_generation_prompt" in sig.parameters:
+            kw["add_generation_prompt"] = add_generation_prompt
+        if "return_tensors" in sig.parameters and tokenize:
+            kw["return_tensors"] = "pt"
+        if disable_thinking and ("enable_thinking" in sig.parameters):
+            kw["enable_thinking"] = False
+
+    try:
+        return fn(messages, **kw)
+    except TypeError:
+        for k in ["enable_thinking", "add_generation_prompt", "return_tensors", "tokenize"]:
+            if k in kw:
+                kw.pop(k, None)
+                try:
+                    return fn(messages, **kw)
+                except TypeError:
+                    continue
+        return fn(messages)
+
+def _to_ids(x):
+    # returns List[int]
+    if isinstance(x, dict) and "input_ids" in x:
+        x = x["input_ids"]
+    # BatchEncoding acts dict-like; above covers it
+    if torch.is_tensor(x):
+        # [1, L] or [L]
+        if x.dim() == 2:
+            x = x[0]
+        return x.tolist()
+    if isinstance(x, list):
+        # could be list[int] or list[list[int]]
+        if len(x) > 0 and isinstance(x[0], list):
+            return x[0]
+        return x
+    raise TypeError(f"Unexpected chat_template return type: {type(x)}")
+
+
 # ---------------- dataset ----------------
 class EndoDataset(Dataset):
     """
@@ -90,7 +138,10 @@ class EndoDataset(Dataset):
                  tokenizer: PreTrainedTokenizerBase,
                  struct_specs: Dict[str, StructSpec],   # {"EGD": spec, "Colonoscopy": spec} or {"ALL": spec}
                  max_input=512, max_target=256,
-                 use_instruct: bool = False):
+                 use_instruct: bool = False,
+                 chat_mode: bool = False,
+                 disable_thinking: bool = False,
+                 chat_system: str = "请根据镜下所见生成镜下诊断和建议，输出格式为：诊断：… 建议：…"):
         self.rows = rows
         self.tok = tokenizer
         self.struct_specs = struct_specs
@@ -98,6 +149,10 @@ class EndoDataset(Dataset):
         self.max_target = max_target
         self.use_instruct = use_instruct
         self._unified = ("ALL" in struct_specs) and (len(struct_specs) == 1)
+        self.chat_mode = chat_mode
+        self.disable_thinking = disable_thinking
+        self.chat_system = chat_system
+
         # print(f"[EndoDataset] unified={self._unified}  available_specs={list(self.struct_specs.keys())}")
     
         # Ensure tokenizer has pad token and left padding
@@ -134,7 +189,7 @@ class EndoDataset(Dataset):
 
         instr = "<INSTR>请根据以下“镜下所见”生成 诊断： 和 建议：</INSTR>"
         inp   = f"<INPUT>\n{obs}\n</INPUT>"
-        tgt   = f"<DIAG>诊断：{diag}</DIAG> <ADV>建议：{adv}</ADV>"
+        tgt   = f"诊断：{diag}\n建议：{adv}"
 
         return f"{instr}\n\n{inp}", tgt
 
@@ -154,26 +209,81 @@ class EndoDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         r = self.rows[idx]
 
-        # Raw 镜下所见 (may contain accidental诊断/建议 tail)
         raw_obs = str(r["镜下所见"]).strip()
-        obs = _strip_diag_adv_from_obs(raw_obs)
+        obs = raw_obs
+        obs = obs.replace("\r\n", "\n").replace("\r", "\n")
+        # obs = _strip_diag_adv_from_obs(raw_obs)
 
-        # Split combined field into DIAG/ADV (from dedicated column)
+        # Split combined field into DIAG/ADV
         mixed = r.get("诊断/建议", "")
         diag_txt, adv_txt = split_diag_adv(mixed)
 
-        # Build prompt/target
-        if self.use_instruct:
-            inp_text, tgt_text = self._format_headA_prompt(obs, diag_txt, adv_txt)
-        else:
-            # plain LM mode: input is just镜下所见, target is tagged DIAG/ADV
-            inp_text = obs
-            tgt_text = f"<DIAG>诊断：{diag_txt}</DIAG> <ADV>建议：{adv_txt}</ADV>"
+        # Clean label to strict format (you already patched this)
+        def _clean_label(x: str) -> str:
+            x = (x or "").strip()
+            x = unicodedata.normalize("NFKC", x)
+            x = re.sub(r"\s+", " ", x).strip()
+            return x or "无"
 
-        # Tokenize (no padding)
-        enc_inp = self.tok(inp_text, add_special_tokens=False, truncation=True, max_length=self.max_input)
-        enc_tgt = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)
-        inp_ids, tgt_ids = enc_inp["input_ids"], enc_tgt["input_ids"]
+        diag_txt = _clean_label(re.sub(r"^【?诊断】?[:：]\s*", "", diag_txt))
+        adv_txt  = _clean_label(re.sub(r"^【?建议】?[:：]\s*", "", adv_txt))
+
+        if self.chat_mode:
+            tgt_text = f"诊断：{diag_txt}\n建议：{adv_txt}"
+        elif self.use_instruct:
+            tgt_text = f"<DIAG>诊断：{diag_txt}</DIAG>\n<ADV>建议：{adv_txt}</ADV>"
+        else:
+            tgt_text = f"{diag_txt}\n{adv_txt}"
+        # normalize newlines for consistent tokenization    
+        tgt_text = tgt_text.replace("\r\n", "\n").replace("\r", "\n")
+
+        # ---------- build input text ----------
+        if self.chat_mode and _supports_apply_chat_template(self.tok):
+            messages = [
+                {"role": "system", "content": self.chat_system},
+                {"role": "user", "content": obs},
+            ]
+            # Build prompt tokens (no assistant content) + generation prompt
+            # We *train* by concatenating prompt + target tokens, so prompt side should end with "assistant:" marker.
+            chat_out = _apply_chat(
+                self.tok,
+                messages,
+                add_generation_prompt=True,
+                disable_thinking=self.disable_thinking,
+                tokenize=True,
+            )
+            prompt_ids = _to_ids(chat_out)
+            prompt_ids = prompt_ids[-self.max_input:]
+
+            # Target tokens: we need the assistant content *without* re-adding system/user
+            # So we append the assistant message content only.
+            # Many chat templates want the assistant to be plain text; we just tokenize tgt_text directly.
+            target_ids = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)["input_ids"]
+
+            eos = self.tok.eos_token_id
+            if eos is not None:
+                # append EOS if there is room; truncation logic later will clip if needed
+                target_ids = target_ids[: self.max_target - 1] + [eos]
+
+            inp_ids = prompt_ids
+            tgt_ids = target_ids
+
+        else:
+            # Fallback (non-chat) — keep a stable format for ablations
+            if self.use_instruct:
+                instr = "请根据以下“镜下所见”生成诊断和建议，输出格式为：诊断：… 建议：…"
+                inp_text = f"{instr}\n\n镜下所见：\n{obs}\n"
+            else:
+                inp_text = obs
+
+            enc_inp = self.tok(inp_text, add_special_tokens=False, truncation=True, max_length=self.max_input)
+            enc_tgt = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)
+            tgt_ids = enc_tgt["input_ids"]
+            eos = self.tok.eos_token_id
+            if eos is not None:
+                tgt_ids = tgt_ids[: self.max_target - 1] + [eos]
+
+            inp_ids = enc_inp["input_ids"]
 
         # Concatenate with cap: keep prompt intact; trim target
         max_len = self.max_input + self.max_target
@@ -208,6 +318,12 @@ class EndoDataset(Dataset):
         # Exam/spec selection
         exam_raw  = r["exam_type_id"]
         exam_norm = _norm_exam(exam_raw)
+
+        if (not self._unified) and (exam_norm is None):
+            raise ValueError(
+                f"[EndoDataset] Bad exam_type_id at idx={idx}: {exam_raw!r}"
+            )
+        
         spec_key  = "ALL" if self._unified else exam_norm
         spec      = self._spec_for_exam(spec_key)
         exam_for_pack = "ALL" if self._unified else exam_norm
