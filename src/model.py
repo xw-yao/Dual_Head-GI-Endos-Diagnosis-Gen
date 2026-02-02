@@ -5,7 +5,7 @@ import torch.nn as nn
 from transformers import AutoModelForCausalLM
 
 class DualHeadLM(nn.Module):
-    def __init__(self, model_name: str = None, struct_spec=None, hidden_dim: int = 1024, dropout: float = 0.1, **kwargs):
+    def __init__(self, model_name: str = None, struct_spec=None, hidden_dim: int = 1024, dropout: float = 0.1, torch_dtype=torch.float32, **kwargs):
         """
         Shared decoder backbone with two prediction heads:
             - Head-A: language modeling (free-text generation)
@@ -20,7 +20,7 @@ class DualHeadLM(nn.Module):
         self.backbone = AutoModelForCausalLM.from_pretrained(
             model_name,
             trust_remote_code=True,
-            dtype=torch.float32,
+            torch_dtype=torch_dtype,
         )
         # ensure we can access hidden states from the LM forward
         self.backbone.config.output_hidden_states = True
@@ -57,8 +57,6 @@ class DualHeadLM(nn.Module):
         print(f"[init] struct_dim={self.struct_head_fc2.out_features}  num_slots={len(struct_spec.slots)}")
 
         self.act = nn.GELU()
-        # LM head is inside backbone; expose a handle if you want
-        self.lm_head = self.backbone.lm_head
 
     def forward(self, input_ids=None, attention_mask=None, **kwargs):
         out = self.backbone(
