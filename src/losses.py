@@ -18,29 +18,30 @@ def lm_loss(
     B, T_log, V = lm_logits.shape
     T_lab = labels_text.shape[1]
 
-    # Align time dims (defensive)
-    if T_log != T_lab:
-        if T_log > T_lab:
-            lm_logits = lm_logits[:, T_log - T_lab :, :]
-        else:
-            labels_text = labels_text[:, labels_text.shape[1] - T_log :]
+    # 1) Align time dims (defensive) using the MIN length
+    T = min(T_log, T_lab)
+    lm_logits = lm_logits[:, -T:, :]      # keep last T
+    labels_text = labels_text[:, -T:]     # keep last T
 
-    # Flatten
-    logits_flat = lm_logits.contiguous().view(-1, V)
-    labels_flat = labels_text.contiguous().view(-1)
+    # 2) CORRECT CAUSAL SHIFT: logits at t predict labels at t+1
+    if T <= 1:
+        return lm_logits.new_zeros(())  # nothing to supervise
 
-    # If ALL labels are ignore_index, return 0 (not nan)
+    shift_logits = lm_logits[:, :-1, :].contiguous()  # [B, T-1, V]
+    shift_labels = labels_text[:, 1:].contiguous()    # [B, T-1]
+
+    # 3) Flatten
+    logits_flat = shift_logits.view(-1, V)
+    labels_flat = shift_labels.view(-1)
+
     valid_mask = labels_flat.ne(ignore_index)
-    valid_count = valid_mask.sum()
-    if valid_count == 0:
-        return logits_flat.new_zeros(())  # scalar 0.0 on correct device/dtype
+    if valid_mask.sum() == 0:
+        return logits_flat.new_zeros(())
 
-    # Compute loss only on valid positions
     loss_per_token = F.cross_entropy(
         logits_flat, labels_flat, ignore_index=ignore_index, reduction="none"
     )
-    loss = loss_per_token[valid_mask].mean()
-    return loss
+    return loss_per_token[valid_mask].mean()
 
 # ----------------------------
 # Head-B: structured loss
@@ -49,67 +50,79 @@ def _span(x: torch.Tensor, start: int, end: int) -> torch.Tensor:
     return x[..., start:end]
 
 def struct_loss(
-    struct_logits: torch.Tensor,   # [B, total_dim] raw logits (categorical/multilabel) or values (float slot)
-    labels_struct: torch.Tensor,   # [B, total_dim] one-hot/multi-hot; float for regression slot
-    labels_eos: torch.Tensor,      # [B, num_slots] 0/1 presence mask for each slot (our EOS-cls targets)
+    struct_logits: torch.Tensor,
+    labels_struct: torch.Tensor,
+    labels_eos: torch.Tensor,
     spec: StructSpec,
+    keep_families: set[str] | None = None,
 ) -> torch.Tensor:
     """
     Slot-aware composite:
-      - categorical (incl. ordinal/range encoded as categorical): CrossEntropy
-      - multilabel: BCEWithLogits (per class), then mean over classes
-      - float_min0: SmoothL1 (Huber)
+      - categorical: CrossEntropy
+      - multilabel: BCEWithLogits
+      - float_min0: SmoothL1
     Each slot is masked by its EOS target (labels_eos).
+    If keep_families is set, only compute loss on slots whose s.name is in keep_families.
     """
-    B = struct_logits.size(0)
     assert labels_struct.shape == struct_logits.shape, "labels_struct and struct_logits must align"
     assert labels_eos.shape[1] == len(spec.slots), "labels_eos length must equal number of slots"
 
+    # --- one-time sanity log for StructLoss dim restriction ---
+    if keep_families is not None and not hasattr(struct_loss, "_logged"):
+        kept_slots = []
+        kept_dims = 0
+        for s in spec.slots:
+            if s.name in keep_families:
+                kept_slots.append(s.name)
+                kept_dims += (s.end_idx - s.start_idx)
+
+        total_dims = spec.total_dim
+        total_slots = len(spec.slots)
+
+        print(
+            f"[train/struct_loss] dims_kept={kept_dims} / {total_dims}  "
+            f"slots_kept={len(kept_slots)} / {total_slots}  "
+            f"keep_families={sorted(keep_families)}"
+        )
+        struct_loss._logged = True
+    # ------------------------------------------------------------------
+
     losses = []
-    # We average over *active* slots to keep scale stable across examples
-    active_weights = []
 
     for slot_idx, s in enumerate(spec.slots):
+        if keep_families is not None and s.name not in keep_families:
+            continue
+
         log_span = _span(struct_logits, s.start_idx, s.end_idx)  # [B, C]
         lbl_span = _span(labels_struct, s.start_idx, s.end_idx)  # [B, C]
         mask = labels_eos[:, slot_idx].float()                   # [B]
 
         if s.kind == "categorical":
-            # one-hot -> class indices
             with torch.no_grad():
                 tgt_idx = lbl_span.argmax(dim=-1)  # [B]
             valid = mask > 0.5
             if valid.any():
-                ce = F.cross_entropy(log_span[valid], tgt_idx[valid])
-                losses.append(ce)
-                active_weights.append(1.0)
+                losses.append(F.cross_entropy(log_span[valid], tgt_idx[valid]))
 
         elif s.kind == "multilabel":
-            # BCE over classes, mean over classes, then mask per-sample
             bce = F.binary_cross_entropy_with_logits(log_span, lbl_span, reduction="none")  # [B, C]
             bce = bce.mean(dim=-1)  # [B]
             if mask.sum() > 0:
                 losses.append((bce * mask).sum() / (mask.sum() + 1e-8))
-                active_weights.append(1.0)
 
         elif s.kind == "float_min0":
-            # regression on single value
             pred = log_span[..., 0]
-            tgt = lbl_span[..., 0]
+            tgt  = lbl_span[..., 0]
             l1 = F.smooth_l1_loss(pred, tgt, reduction="none")  # [B]
             if mask.sum() > 0:
                 losses.append((l1 * mask).sum() / (mask.sum() + 1e-8))
-                active_weights.append(1.0)
 
         else:
-            # should not happen: ordinals/ranges are modeled as categorical above
             continue
 
     if not losses:
-        # No slots were marked present in this batch; return zero to avoid NaN
         return struct_logits.new_tensor(0.0)
 
-    # Mean over active slot terms (keeps scale comparable across batches)
     return torch.stack(losses, dim=0).mean()
 
 # ----------------------------
@@ -144,7 +157,10 @@ def total_loss(
     eos_keep_families: set[str] | None = None,
 ):
     L_text   = lm_loss(lm_logits.float(), labels_text)
-    L_struct = struct_loss(struct_logits.float(), labels_struct, labels_eos, spec)
+    L_struct = struct_loss(
+        struct_logits.float(), labels_struct, labels_eos, spec,
+        keep_families={"segment", "lesion_type", "actions"}  # slot names in spec
+    )
 
     if eos_keep_families is not None:
         m = make_eos_family_mask(spec, eos_keep_families).to(eos_logits.device)         # [num_slots]
