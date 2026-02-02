@@ -32,10 +32,78 @@ except Exception:
 # ------------------------------
 # Utility helpers
 # ------------------------------
-def _safe_sigmoid(x: np.ndarray) -> np.ndarray:
+def _safe_sigmoid_np(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
     x = np.clip(x, -60.0, 60.0)
     return 1.0 / (1.0 + np.exp(-x))
+
+def _decode_struct_binary_from_logits(
+    logits_np: np.ndarray,
+    spec,
+    *,
+    score_thresh: float = 0.3,
+    float_eps: float = 1e-6,
+    float_mode: str = "eps",
+    cat_mode: str = "gate",
+    cat_conf_thresh: float = 0.5,
+    return_cat_stats: bool = False,   # <<< NEW
+):
+    B, D = logits_np.shape
+    out = np.zeros((B, D), dtype=bool)
+
+    cat_confs = []  
+    _logged_bad_span = False
+
+    def _softmax_np(x):
+        x = x - np.max(x, axis=1, keepdims=True)
+        x = np.clip(x, -60.0, 60.0)
+        ex = np.exp(x)
+        return ex / (np.sum(ex, axis=1, keepdims=True) + 1e-12)
+    
+    for s in spec.slots:
+        st, ed = int(s.start_idx), int(s.end_idx)
+
+        if st < 0 or ed > D or ed <= st:
+            if not _logged_bad_span:
+                print(f"[decode_struct] BAD SPAN slot={getattr(s,'name',None)} kind={getattr(s,'kind',None)} st={st} ed={ed} D={D} (skipping)")
+                _logged_bad_span = True
+            continue
+            
+        span = logits_np[:, st:ed]
+
+        if s.kind == "categorical":
+            prob = _softmax_np(span)
+            idx = np.argmax(prob, axis=1)
+            conf = prob[np.arange(B), idx]
+            cat_confs.append(conf)
+
+            if cat_mode == "always":
+                out[np.arange(B), st + idx] = True
+            else:
+                keep = conf >= cat_conf_thresh
+                if np.any(keep):
+                    out[np.where(keep)[0], st + idx[keep]] = True
+
+        elif s.kind == "multilabel":
+            prob = _safe_sigmoid_np(span)
+            out[:, st:ed] = (prob >= score_thresh)
+
+        elif s.kind == "float_min0":
+            if float_mode == "always0":
+                pass
+            elif float_mode == "always1":
+                out[:, st:ed] = True
+            else:
+                out[:, st] = (span[:, 0] > float_eps)
+
+    if return_cat_stats:
+        if cat_confs:
+            cat_conf_all = np.concatenate(cat_confs, axis=0)
+        else:
+            cat_conf_all = np.array([], dtype=np.float32)
+        return out, cat_conf_all
+
+    return out
 
 def _to_bool2d(arr) -> np.ndarray:
     a = np.asarray(arr)
@@ -120,33 +188,68 @@ def text_score(bert_f1: float, rougeL: float, chrf: float, w=(0.5, 0.3, 0.2)) ->
 # Head-B: structure metrics
 # ------------------------------
 def struct_f1s(
-    y_true_bin: np.ndarray,
-    y_pred_scores: np.ndarray,
+    y_true_struct: np.ndarray,      # [N, D] packed labels_struct (one-hot/multi-hot)
+    y_pred_logits: np.ndarray,      # [N, D] raw logits
+    spec,                           # StructSpec
     *,
-    threshold: float = 0.5,
-    is_logits: bool = True
+    score_thresh: float = 0.5,      # used for multilabel decoding only
+    float_mode: str = "always0",    # usually ignore floats in F1
+    cat_mode: str = "gate",         # "always" or "gate"
+    cat_conf_thresh: float = 0.5,   # gate threshold for categorical slots
+    keep_families: set[str] | None = None,   
 ) -> Dict[str, float]:
     """
-    Return macro/micro F1 only (no AUROC etc.).
-    y_true_bin: [N, L] {0,1}
-    y_pred_scores: [N, L] logits or probs
+    Slot-aware decoding + F1 over dims.
+
+    If keep_families is provided, only dims belonging to those slot families
+    are included in the macro/micro counts (without slicing the packed vectors).
     """
-    y_true = (np.asarray(y_true_bin) > 0)
-    if is_logits:
-        y_prob = _safe_sigmoid(np.asarray(y_pred_scores))
+
+    y_true = (np.asarray(y_true_struct) > 0.5)
+
+    # slot-aware binarization in the same packed space as labels_struct
+    Bbin = _decode_struct_binary_from_logits(
+        np.asarray(y_pred_logits),
+        spec,
+        score_thresh=float(score_thresh),
+        float_mode=str(float_mode),
+        cat_mode=str(cat_mode),
+        cat_conf_thresh=float(cat_conf_thresh),
+        return_cat_stats=False,
+    )
+
+    # Build an "allowed dims" mask in packed space
+    if keep_families is not None:
+        D = y_true.shape[1]
+        dim_mask = np.zeros((D,), dtype=bool)
+        for s in spec.slots:
+            fam = str(getattr(s, "name", ""))  # your code uses s.name as family
+            if fam in keep_families:
+                st, ed = int(s.start_idx), int(s.end_idx)
+                # guard bad spans
+                if 0 <= st < ed <= D:
+                    dim_mask[st:ed] = True
+
+        # If nothing matched, fall back to full vector to avoid all-zero mask weirdness
+        if dim_mask.any():
+            y_true_use = y_true[:, dim_mask]
+            Bbin_use   = Bbin[:, dim_mask]
+        else:
+            y_true_use = y_true
+            Bbin_use   = Bbin
     else:
-        y_prob = np.asarray(y_pred_scores)
-    y_pred = (y_prob >= threshold)
+        y_true_use = y_true
+        Bbin_use   = Bbin
 
     # micro
-    tp, fp, fn = _prf1_counts(y_true, y_pred)
+    tp, fp, fn = _prf1_counts(y_true_use, Bbin_use)
     _, _, f1_micro = _p_r_f1(tp, fp, fn)
 
-    # macro (avg over slots)
-    L = y_true.shape[1]
+    # macro (avg over dims)
+    L = y_true_use.shape[1]
     f1s = []
     for j in range(L):
-        tpj, fpj, fnj = _prf1_counts(y_true[:, j], y_pred[:, j])
+        tpj, fpj, fnj = _prf1_counts(y_true_use[:, j], Bbin_use[:, j])
         _, _, f1j = _p_r_f1(tpj, fpj, fnj)
         f1s.append(f1j)
     f1_macro = float(np.mean(f1s)) if L else 0.0
@@ -185,6 +288,48 @@ def consistency_macro_f1(
         f1s.append(f1j)
     return float(np.mean(f1s)) if L else 0.0
 
+def consistency_A_to_B(
+    y_slots_from_text: np.ndarray,
+    y_slots_from_headb: np.ndarray,
+    *,
+    ignore_empty_A: bool = True,
+) -> float:
+    """
+    Asymmetric consistency: only evaluate indices where A==1 (Head-A mentions).
+    Computes per-example recall: |A ∩ B| / |A|, then averages over examples.
+
+    If an example has no A positives:
+      - ignore_empty_A=True  -> exclude from average (recommended)
+      - ignore_empty_A=False -> define score as 0.0 for that example
+    """
+    A = _to_bool2d(y_slots_from_text)
+    B = _to_bool2d(y_slots_from_headb)
+    if A.shape != B.shape:
+        raise ValueError(f"Inconsistent shapes for consistency check: {A.shape} vs {B.shape}")
+
+    denom = A.sum(axis=1).astype(np.float32)  # [N]
+    numer = np.logical_and(A, B).sum(axis=1).astype(np.float32)
+
+    if ignore_empty_A:
+        mask = denom > 0
+        if not np.any(mask):
+            return 0.0
+        return float(np.mean(numer[mask] / (denom[mask] + 1e-12)))
+    else:
+        per_ex = numer / (denom + 1e-12)
+        per_ex = np.where(denom > 0, per_ex, 0.0)
+        return float(np.mean(per_ex))
+
+def consistency_f1(yA: np.ndarray, yB: np.ndarray) -> float:
+    # yA,yB: [N, D] bool
+    inter = np.logical_and(yA, yB).sum(axis=1).astype(np.float32)
+    a = yA.sum(axis=1).astype(np.float32)
+    b = yB.sum(axis=1).astype(np.float32)
+
+    prec = inter / (b + 1e-12)  # B→A
+    rec  = inter / (a + 1e-12)  # A→B
+    f1   = 2 * prec * rec / (prec + rec + 1e-12)
+    return float(f1.mean())
 
 # ------------------------------
 # Final composite
