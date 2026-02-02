@@ -54,6 +54,27 @@ def split_diag_adv(mixed: str) -> tuple[str, str]:
     if not a: a = "无"
     return d, a
 
+def _pick_eos_id_for_model(tok, *, chat_mode: bool) -> int | None:
+    """
+    EOS choice should follow *prompting style*, not just model family.
+
+    - chat_mode=True  -> prefer <|im_end|> if tokenizer supports it
+    - chat_mode=False -> use tok.eos_token_id (Qwen-Base usually <|endoftext|>)
+    """
+    if chat_mode:
+        try:
+            im_end = tok.convert_tokens_to_ids("<|im_end|>")
+            unk = getattr(tok, "unk_token_id", None)
+            if isinstance(im_end, int) and im_end >= 0 and (unk is None or im_end != int(unk)):
+                return int(im_end)
+        except Exception:
+            pass  # fall through
+
+    eos = getattr(tok, "eos_token_id", None)
+    if isinstance(eos, (list, tuple)):
+        eos = eos[0]
+    return int(eos) if isinstance(eos, int) and eos >= 0 else None
+
 # --- NEW: robustly strip leaked DIAG/ADV from 镜下所见 ----------------
 _LEAK_HEAD_PAT = re.compile(
     r"(?:<DIAG>|<ADV>|【诊断】|诊断[:：]|【建议】|建议[:：])",
@@ -187,11 +208,11 @@ class EndoDataset(Dataset):
         diag = _clean(diag)
         adv  = _clean(adv)
 
-        instr = "<INSTR>请根据以下“镜下所见”生成 诊断： 和 建议：</INSTR>"
-        inp   = f"<INPUT>\n{obs}\n</INPUT>"
+        instr = "请根据“镜下所见”生成诊断和建议，并区分肠镜与胃镜；输出两行：诊断：… 建议：…"
+        inp   = f"\n{obs}\n"
         tgt   = f"诊断：{diag}\n建议：{adv}"
 
-        return f"{instr}\n\n{inp}", tgt
+        return f"{instr}\n{inp}", tgt
 
     def _spec_for_exam(self, exam_type: Optional[str]) -> StructSpec:
         # Unified: always use the unioned spec
@@ -218,7 +239,7 @@ class EndoDataset(Dataset):
         mixed = r.get("诊断/建议", "")
         diag_txt, adv_txt = split_diag_adv(mixed)
 
-        # Clean label to strict format (you already patched this)
+        # Clean label to strict format
         def _clean_label(x: str) -> str:
             x = (x or "").strip()
             x = unicodedata.normalize("NFKC", x)
@@ -230,39 +251,42 @@ class EndoDataset(Dataset):
 
         if self.chat_mode:
             tgt_text = f"诊断：{diag_txt}\n建议：{adv_txt}"
-        elif self.use_instruct:
-            tgt_text = f"<DIAG>诊断：{diag_txt}</DIAG>\n<ADV>建议：{adv_txt}</ADV>"
+            assert tgt_text.startswith("诊断："), f"Bad chat target prefix: {tgt_text[:20]!r}"
         else:
-            tgt_text = f"{diag_txt}\n{adv_txt}"
+            tgt_text = f"诊断：{diag_txt}\n建议：{adv_txt}"
         # normalize newlines for consistent tokenization    
         tgt_text = tgt_text.replace("\r\n", "\n").replace("\r", "\n")
 
         # ---------- build input text ----------
         if self.chat_mode and _supports_apply_chat_template(self.tok):
+            # 1) Build messages WITHOUT assistant content
             messages = [
                 {"role": "system", "content": self.chat_system},
                 {"role": "user", "content": obs},
             ]
-            # Build prompt tokens (no assistant content) + generation prompt
-            # We *train* by concatenating prompt + target tokens, so prompt side should end with "assistant:" marker.
+
+            # 2) Get an OPEN assistant turn: ... <|im_start|>assistant\n
             chat_out = _apply_chat(
                 self.tok,
                 messages,
-                add_generation_prompt=True,
+                add_generation_prompt=True,   # IMPORTANT: open assistant
                 disable_thinking=self.disable_thinking,
                 tokenize=True,
             )
             prompt_ids = _to_ids(chat_out)
             prompt_ids = prompt_ids[-self.max_input:]
 
-            # Target tokens: we need the assistant content *without* re-adding system/user
-            # So we append the assistant message content only.
-            # Many chat templates want the assistant to be plain text; we just tokenize tgt_text directly.
-            target_ids = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)["input_ids"]
+            target_ids = self.tok(
+                tgt_text,  # tgt_text should be f"{diag_txt}\n建议：{adv_txt}"
+                add_special_tokens=False,
+                truncation=True,
+                max_length=self.max_target,
+            )["input_ids"]
 
-            eos = self.tok.eos_token_id
+            # 5) Append EOS safely (handle list eos_token_id)
+            # 5) Append EOS (model-aware)
+            eos = _pick_eos_id_for_model(self.tok, chat_mode=True)
             if eos is not None:
-                # append EOS if there is room; truncation logic later will clip if needed
                 target_ids = target_ids[: self.max_target - 1] + [eos]
 
             inp_ids = prompt_ids
@@ -271,15 +295,15 @@ class EndoDataset(Dataset):
         else:
             # Fallback (non-chat) — keep a stable format for ablations
             if self.use_instruct:
-                instr = "请根据以下“镜下所见”生成诊断和建议，输出格式为：诊断：… 建议：…"
+                instr = "请根据“镜下所见”生成诊断和建议，并区分肠镜与胃镜；输出两行：诊断：… 建议：…"
                 inp_text = f"{instr}\n\n镜下所见：\n{obs}\n"
             else:
-                inp_text = obs
+                inp_text = f"镜下所见：\n{obs}\n"
 
             enc_inp = self.tok(inp_text, add_special_tokens=False, truncation=True, max_length=self.max_input)
             enc_tgt = self.tok(tgt_text, add_special_tokens=False, truncation=True, max_length=self.max_target)
             tgt_ids = enc_tgt["input_ids"]
-            eos = self.tok.eos_token_id
+            eos = _pick_eos_id_for_model(self.tok, chat_mode=False)
             if eos is not None:
                 tgt_ids = tgt_ids[: self.max_target - 1] + [eos]
 
@@ -331,8 +355,15 @@ class EndoDataset(Dataset):
         labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_for_pack)
         labels_eos    = make_eos_targets(r["headB_labels"], spec)
 
+        # keep per-example exam type ALWAYS (for masking)
+        exam_item = exam_norm if exam_norm is not None else "UNKNOWN"
+
         return {
-            "exam_type": (exam_norm if not self._unified else "ALL"),
+            # per-example type (what eval needs)
+            "exam_type": exam_item,          # keep existing key name
+            "exam_types": exam_item,         # optional: add explicit plural key if your collate expects it
+            # (you can keep only one of these; see note below)
+
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels_text": labels_text,
@@ -355,10 +386,12 @@ def _flatten_labels(headB_labels: dict) -> dict:
     d = _ensure_dict(headB_labels)
     out = {}
 
-    # 1) segment (choose first if list provided)
+    # 1) segment (multilabel)
     segs = d.get("segments")
-    if isinstance(segs, list) and len(segs) > 0 and isinstance(segs[0], str):
-        out["segment"] = segs[0].strip()
+    if isinstance(segs, list):
+        out["segment"] = [s.strip() for s in segs if isinstance(s, str) and s.strip()]
+    elif isinstance(segs, str) and segs.strip():
+        out["segment"] = [segs.strip()]
 
     # 2) actions (pass-through)
     if "actions" in d:
