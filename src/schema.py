@@ -50,7 +50,7 @@ def _spec_for_exam(exam: Optional[str]) -> StructSpec:
 
         if name == "segment":
             classes = _get_classes("segment", exam)
-            k = "categorical"; C = len(classes)
+            k = "multilabel"; C = len(classes)
         elif kind_norm in ("categorical",):
             classes = _get_classes(name, exam)
             k = "categorical"; C = len(classes)
