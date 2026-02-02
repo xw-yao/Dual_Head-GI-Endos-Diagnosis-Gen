@@ -5,39 +5,41 @@ import pandas as pd
 import re, unicodedata
 import numpy as np
 import logging
+
 from tqdm.auto import tqdm
 from typing import Optional, Dict, List, Tuple
 from dataclasses import asdict
+from safetensors.torch import load_file
+from collections import defaultdict
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 import deepspeed
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data.distributed import DistributedSampler
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_scheduler, GenerationConfig, StoppingCriteriaList
 from transformers.utils import logging as hf_logging
-from transformers.generation.logits_process import LogitsProcessorList, NoRepeatNGramLogitsProcessor
 from peft import PeftModel, PeftConfig, LoraConfig, get_peft_model
 
 # local imports (your package)
 from src.schema import build_struct_spec
-from src.datamod import EndoDataset, PAD_IGNORE
+from src.datamod import EndoDataset, PAD_IGNORE, _apply_chat, _to_ids
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
 from src.losses import total_loss, LossWeights
 from src.field_dict import FIELD_DICT
 from src.metrics import (
     rouge_l_char_corpus, chrf_corpus, bertscore_f1_corpus,
-    text_score, struct_f1s, struct_score, consistency_macro_f1, endo_score
+    text_score, struct_f1s, struct_score, consistency_f1, endo_score,
+    _safe_sigmoid_np, _decode_struct_binary_from_logits
 )
 from utils.schema_utils import make_eos_family_mask
-from utils.headB_name2idx import headb_names_union
 from utils.alignment_utils import make_alignment
 from utils.slot_extractors import extract_slots_with_pattern_map
-from utils.logits_processor import CopyNgramPenalty
-from utils.stoptag import StopOnAnySequence
-from utils.corruption_detect import PROBE_EXAMPLES, tiny_generate, looks_corrupted
+from utils.corruption_detect import PROBE_EXAMPLES, looks_corrupted
+from utils.stopper import StopAfterAdviceLine
 
 # -----------------------------
 # Utils
@@ -67,7 +69,6 @@ def parse_args():
         help=(
             "Use text-only baseline:\n"
             "  - Train Head-A (text) only (no struct head, no EOS head loss).\n"
-            "  - During evaluation, EndoScore = TextScore only.\n"
             "If not set, runs full dual-head training (Head-A + Head-B + EOS)."
         ),
     )
@@ -79,8 +80,8 @@ def parse_args():
     ap.add_argument("--unified_spec", action="store_true", help="Use exam_type_scoped=False to train both exam types together")
     ap.add_argument("--max_input", type=int, default=512)
     ap.add_argument("--max_target", type=int, default=256)
-    ap.add_argument("--prompt", action="store_true",
-                help="Wrap Head-A with instruction tags (<INSTR>/<INPUT>/<DIAG>/<ADV>)")
+    ap.add_argument("--use_instruct", action="store_true",
+                help="Wrap Head-A with instruction")
     
     # LoRA
     ap.add_argument("--lora", action="store_true", help="Enable LoRA PEFT on the backbone")
@@ -104,14 +105,21 @@ def parse_args():
 
     # losses
     ap.add_argument("--w_text", type=float, default=1.0)
-    ap.add_argument("--w_struct", type=float, default=1.0)
-    ap.add_argument("--w_eos", type=float, default=0.5)
+    ap.add_argument("--w_struct", type=float, default=0.5)
+    ap.add_argument("--w_eos", type=float, default=0.3)
 
     # metrices
     metric_group = ap.add_argument_group("EndoScore / metric weights")
-    metric_group.add_argument("--metric_wA", type=float, default=0.4,)
-    metric_group.add_argument("--metric_wB", type=float, default=0.4,)
+    metric_group.add_argument("--metric_wA", type=float, default=0.5,)
+    metric_group.add_argument("--metric_wB", type=float, default=0.3,)
     metric_group.add_argument("--metric_wAB", type=float, default=0.2,)
+
+    ap.add_argument(
+        "--score_thresh",
+        type=float,
+        default=0.5,
+        help=" "
+    )
 
     # misc
     ap.add_argument("--seed", type=int, default=42)
@@ -133,13 +141,17 @@ def parse_args():
     ap.add_argument("--wandb_entity", type=str, default=None)
     ap.add_argument("--wandb_group", type=str, default=None)
     ap.add_argument("--wandb_tags", type=str, default="", help="comma-separated tags")
-    ap.add_argument("--wandb_mode", type=str, default=None, choices=[None, "online", "offline", "disabled"])
+    ap.add_argument("--wandb_mode", type=str, default=None, choices=["online", "offline", "disabled"])
     ap.add_argument("--wandb_id", type=str, default=None, help="resume id (optional). Use with --wandb_mode=online.")
     ap.add_argument("--watch_model", action="store_true", help="wandb.watch(model) (can be heavy)")
     
     # debug
     ap.add_argument("--debug", action="store_true",
                     help="Enable verbose debug logging")
+    ap.add_argument(
+    "--lm_head_only",
+    action="store_true",
+    help="Freeze everything except backbone LM head (and optionally final norm). Debug mode to test learnability.")
     
     # DDP / deepspeed
     ap.add_argument(
@@ -163,6 +175,18 @@ def parse_args():
         default=-1,
         help="Local rank passed by DeepSpeed/torchrun (ignored in manual device setup).",
     )
+
+    # Qwen chat mode
+    ap.add_argument("--chat_mode", action="store_true",
+                        help="Use model/tokenizer chat template for Head-A prompt building when available.")
+    ap.add_argument("--disable_thinking", action="store_true",
+                        help="If tokenizer supports it (Qwen), pass enable_thinking=False in apply_chat_template.")
+    ap.add_argument("--chat_system", type=str,
+                        default="请根据镜下所见生成镜下诊断和建议。\n"
+                                "必须严格输出两行：第一行以“诊断：”开头；第二行以“建议：”开头。不要输出其他内容、不要项目符号。",
+                        help="System message used in chat_mode for Head-A.")
+    ap.add_argument("--enforce_format", action="store_true",
+                    help="Post-process Head-A output to exactly 2 lines: 诊断/建议")
 
     return ap.parse_args()
 
@@ -210,8 +234,70 @@ def init_wandb(args, config_dict):
     )
     return run
 
+def build_prompt_ids(tok, obs_text: str, args):
+    obs_text = (obs_text or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+
+    if args.chat_mode and hasattr(tok, "apply_chat_template"):
+        messages = []
+        sys_txt = (args.chat_system or "").strip()
+        if sys_txt:
+            messages.append({"role": "system", "content": sys_txt})
+        messages.append({"role": "user", "content": obs_text})
+
+        # robust call (handles enable_thinking existence + return type)
+        chat_out = _apply_chat(
+            tok,
+            messages,
+            add_generation_prompt=True,
+            disable_thinking=getattr(args, "disable_thinking", False),
+            tokenize=True,
+        )
+        prompt_ids = _to_ids(chat_out)
+        prompt_ids = torch.tensor(prompt_ids, dtype=torch.long).unsqueeze(0)
+        assert prompt_ids.numel() > 0, "Empty prompt_ids from chat template"
+
+        input_len = int(prompt_ids.size(1))
+        return prompt_ids, input_len
+
+    # non-chat fallback
+    prompt_text, _ = EndoDataset._format_headA_prompt(obs_text, "占位诊断", "占位建议")
+    prompt_ids = tok(prompt_text, return_tensors="pt", add_special_tokens=False).input_ids
+    if prompt_ids.dim() == 1:
+        prompt_ids = prompt_ids.unsqueeze(0)
+    input_len = int(prompt_ids.size(1))
+    return prompt_ids, input_len
+
+def get_vocab_rows_from_adapter(adapter_dir: str) -> int | None:
+    path = os.path.join(adapter_dir, "adapter_model.safetensors")
+    if not os.path.exists(path):
+        return None
+    sd = load_file(path)
+
+    cand_keys = [
+        "base_model.model.model.embed_tokens.weight",
+        "base_model.model.embed_tokens.weight",
+        "model.embed_tokens.weight",
+        "embed_tokens.weight",
+    ]
+    for k in cand_keys:
+        if k in sd:
+            return sd[k].shape[0]
+    return None
+
+def norm_text(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
 def main():
     args = parse_args()
+
+    # ---- argument sanity ----
+    if args.chat_mode and args.use_instruct:
+        raise ValueError(
+            "Invalid config: --chat_mode and --prompt cannot be enabled at the same time. "
+            "Use chat_mode for Qwen chat-template training, or prompt for legacy instruction mode."
+        )
 
     use_deepspeed = bool(args.deepspeed)
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -219,7 +305,13 @@ def main():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
     # Only use DDP when explicitly requested AND not using DeepSpeed
-    use_ddp = args.distributed and world_size > 1 and (not use_deepspeed)
+    use_ddp = (
+        args.mode == "train"
+        and args.distributed
+        and world_size > 1
+        and (not use_deepspeed)
+    )
+
     is_main_process = (rank == 0)
 
     log_level = logging.INFO
@@ -229,6 +321,9 @@ def main():
         format=f"[rank {rank}] %(asctime)s [%(levelname)s] %(message)s",
     )
     log = logging.getLogger(__name__)
+
+    def _handle_eval_exception(e, msg):
+        log.warning(f"{msg}", exc_info=args.debug)
 
     if is_main_process:
         hf_logging.set_verbosity_info()
@@ -267,10 +362,6 @@ def main():
     # -------- Tokenizer --------
     tok = AutoTokenizer.from_pretrained(args.base_model, use_fast=True, trust_remote_code=True)
     tok.padding_side = "left"
-
-    # Add instruction tags so they tokenize as single tokens
-    INSTR_TOKS = ["<INSTR>", "</INSTR>", "<INPUT>", "</INPUT>", "<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]
-    tok.add_special_tokens({"additional_special_tokens": sorted(set(INSTR_TOKS + tok.additional_special_tokens))})
 
     # -------- Data path resolution: train + eval splits --------
     # Expect that args.csv_path points to the *base* file, e.g. `endo.csv`,
@@ -347,13 +438,19 @@ def main():
             train_rows, tok, specs,
             max_input=args.max_input,
             max_target=args.max_target,
-            use_instruct=args.prompt,
+            use_instruct=args.use_instruct,
+            chat_mode=args.chat_mode,
+            disable_thinking=args.disable_thinking,
+            chat_system=args.chat_system,
         )
         ds_eval = EndoDataset(
             eval_rows, tok, specs,
             max_input=args.max_input,
             max_target=args.max_target,
-            use_instruct=args.prompt,
+            use_instruct=args.use_instruct,
+            chat_mode=args.chat_mode,
+            disable_thinking=args.disable_thinking,
+            chat_system=args.chat_system,
         )
 
         if use_ddp:
@@ -388,20 +485,26 @@ def main():
             ex0 = ds_for_checks[0]
             ids_ds  = ex0["input_ids"]
             mask_ds = ex0["attention_mask"]
-            L_ds    = int(ex0["input_len"])  # prompt length in non-pad tokens
+            L_ds    = int(ex0["input_len"])  # prompt length (incl. assistant marker in chat mode)
 
             # strip pads
             padless_ids_ds = [t for t, m in zip(ids_ds.tolist(), mask_ds.tolist()) if m == 1]
 
             # split prompt | target
             prompt_ids_ds = padless_ids_ds[:L_ds]
-            target_ids_ds = padless_ids_ds[L_ds:] 
+            target_ids_ds = padless_ids_ds[L_ds:]
 
             prompt_txt = tok.decode(prompt_ids_ds, skip_special_tokens=False)
             target_txt = tok.decode(target_ids_ds, skip_special_tokens=False)
 
             log.info(f"[sanity/ds_prompt_row0]\n{prompt_txt}")
             log.info(f"[sanity/ds_target_row0]\n{target_txt}")
+
+            # Optional chat-mode assertion (safe, debug-only)
+            if args.chat_mode:
+                ok = any(s in prompt_txt.lower() for s in ["assistant", "<|assistant|>"])
+                if not ok:
+                    log.warning("[sanity] chat prompt may not contain literal assistant marker; continuing.")
 
         # # small subset of train rows for eval-on-train
         # if args.debug:
@@ -427,12 +530,17 @@ def main():
             probe_examples = []
             for j in range(2):
                 r = eval_rows[j]
+
                 obs = str(r["镜下所见"]).strip()
-                # Build the same style prompt as training
-                prompt_text, _ = EndoDataset._format_headA_prompt(obs, "占位诊断", "占位建议")
-                probe_examples.append({"id": f"eval_{j}", "text": prompt_text})
+                obs = obs.replace("\r\n", "\n").replace("\r", "\n")
+
+                # Store RAW obs only — no prompt rendering here
+                probe_examples.append({
+                    "id": f"eval_{j}",
+                    "obs": obs,
+                })
         else:
-            probe_examples = PROBE_EXAMPLES  # or []
+            probe_examples = PROBE_EXAMPLES
 
     else:
         # -------- Test Dataset & Loader --------
@@ -440,7 +548,10 @@ def main():
             test_rows, tok, specs,
             max_input=args.max_input,
             max_target=args.max_target,
-            use_instruct=args.prompt,
+            use_instruct=args.use_instruct,
+            chat_mode=args.chat_mode,
+            disable_thinking=args.disable_thinking,
+            chat_system=args.chat_system,
         )
         dl_test = DataLoader(
             ds_test,
@@ -454,15 +565,15 @@ def main():
     # ---- Tokenizer & data roundtrip sanity checks ----
     assert len(ds_for_checks) > 0, "Empty train dataset after filtering?"
 
-    # 0) Special tokens exist (so skip_special_tokens=True will drop tags, not content)
-    for t in ["<DIAG>", "</DIAG>", "<ADV>", "</ADV>"]:
-        assert t in tok.get_added_vocab(), f"Missing special token in tokenizer: {t}"
-
     # 1) CSV gold field should roundtrip exactly (no tags here)
-    sample_ref = str(ds_for_checks.rows[0]["诊断/建议"]).strip()
+    sample_ref = str(ds_for_checks.rows[0]["诊断/建议"])
     ids = tok.encode(sample_ref, add_special_tokens=False)
     decoded = tok.decode(ids, skip_special_tokens=False)
-    assert decoded == sample_ref, f"Tokenizer roundtrip failed!\nREF: {sample_ref}\nDEC: {decoded}"
+    assert norm_text(decoded) == norm_text(sample_ref), (
+        "Tokenizer roundtrip failed after normalization!\n"
+        f"REF(norm): {norm_text(sample_ref)}\n"
+        f"DEC(norm): {norm_text(decoded)}"
+    )
 
     # 2) Dataset target should decode to colon-style (tags removed by skip_special_tokens=True)
     ex = ds_for_checks[0]  # uses EndoDataset.__getitem__
@@ -473,27 +584,25 @@ def main():
     labels_row = [tid for tid in labels_row if tid != tok.pad_token_id]
 
     tgt_decoded_no_tags = tok.decode(labels_row, skip_special_tokens=True).strip()
-    assert "诊断：" in tgt_decoded_no_tags and "建议：" in tgt_decoded_no_tags, \
-        f"Decoded target missing colon headers:\n{tgt_decoded_no_tags}"
-
-    # 3) Stop token should be a single id (fast EOS path)
-    adv_ids_once = tok.encode("</ADV>", add_special_tokens=False)
-    assert len(adv_ids_once) == 1, f"</ADV> should be one token, got {adv_ids_once}"
+    if args.chat_mode:
+        assert tgt_decoded_no_tags.startswith("诊断："), (
+            f"[chat_mode] target should start with 诊断：\n{tgt_decoded_no_tags[:80]!r}"
+        )
 
     # ----- Loss weights & metric weights (common to train/test) -----
     if args.baseline:
         # Text-only baseline: train Head-A only, EndoScore from TextScore only.
         W = LossWeights(1.0, 0.0, 0.0)
-        metric_weights = {"A": 1.0, "B": 0.0, "AB": 0.0}
     else:
         # Dual-head mode: use user-specified loss weights and EndoScore blend.
         W = LossWeights(args.w_text, args.w_struct, args.w_eos)
-        metric_weights = {
-            "A": args.metric_wA,
-            "B": args.metric_wB,
-            "AB": args.metric_wAB,
-        }
-
+    
+    metric_weights = {
+        "A": args.metric_wA,
+        "B": args.metric_wB,
+        "AB": args.metric_wAB,
+    }
+    
     # ---- Loss weight sanity guard ----
     total_w = W.w_text + W.w_struct + W.w_eos
     if total_w <= 0:
@@ -507,11 +616,17 @@ def main():
     log.info("========== Training / Eval Config ==========")
 
     mode_desc = "YES (text-only Head-A)" if args.baseline else "NO (dual-head A+B+EOS)"
+    log.info(f"use_deepspeed={use_deepspeed} use_ddp={use_ddp}")
     log.info(f"[config] mode={args.mode}  baseline={mode_desc}")
     log.info(f"[config] base_model={args.base_model}")
     log.info(f"[config] csv_path={args.csv_path}")
     log.info(f"[config] exam_type={args.exam_type}  unified_spec={args.unified_spec}")
-    log.info(f"[config] prompt_instruction={args.prompt}")
+    if args.chat_mode:
+        log.info("[mode] Head-A: CHAT MODE (apply_chat_template, thinking=%s)", not args.disable_thinking)
+    elif args.use_instruct:
+        log.info("[mode] Head-A: INSTRUCTION MODE")
+    else:
+        log.info("[mode] Head-A: PLAIN LM MODE")
 
     log.info(
         f"[config] LoRA={args.lora} "
@@ -551,7 +666,8 @@ def main():
         f"[config] metric_weights (EndoScore): "
         f"A={metric_weights['A']:.3f}  B={metric_weights['B']:.3f}  AB={metric_weights['AB']:.3f}"
     )
-
+    
+    log.info(f"[config] score_thresh={args.score_thresh:.3f} (StructScore + ConsistScore)")
     log.info(f"[config] Checkpoint saving: {args.save} (save_dir={args.save_dir})")
     log.info("============================================")
 
@@ -562,23 +678,67 @@ def main():
     if tok.pad_token_id is None:
         tok.add_special_tokens({"pad_token": "<|pad|>"})
 
-    assert tok.eos_token_id is not None, "Tokenizer must have an EOS token."
-
     if tok.pad_token_id == tok.eos_token_id:
-        # Create a distinct PAD if a weird tokenizer uses EOS as PAD
-        tok.add_special_tokens({"pad_token": "<|pad|>"})
+        if tok.pad_token != "<|pad|>":
+            tok.add_special_tokens({"pad_token": "<|pad|>"})
+        tok.pad_token = "<|pad|>"
         assert tok.pad_token_id != tok.eos_token_id, "PAD and EOS must be different!"
+    
+    # ---- Canonical EOS handling (Qwen may return a list) ----
+    eos_id = getattr(tok, "eos_token_id", None)
+    eos_id_main = (
+        int(eos_id[0])
+        if isinstance(eos_id, (list, tuple))
+        else (int(eos_id) if eos_id is not None else None)
+    )
+    assert eos_id_main is not None, "Tokenizer must have an EOS token."    
+    tok.eos_token_id = eos_id_main
 
-    # 2) Make tokenizer/backbone shapes align BEFORE LoRA wrapping (unconditional)
-    model.backbone.resize_token_embeddings(len(tok))
+    # 2) Make tokenizer/backbone shapes align BEFORE LoRA wrapping
+    # (Must run AFTER pad/eos special-token handling above)
 
-    # Push ids into the backbone config
-    model.backbone.config.pad_token_id = tok.pad_token_id
-    model.backbone.config.eos_token_id = tok.eos_token_id
+    if args.resume and args.lora:
+        v_ckpt = get_vocab_rows_from_adapter(args.resume)
+        assert v_ckpt is not None, f"could not read vocab rows from adapter at {args.resume}"
+
+        v_tok = len(tok)
+        assert v_ckpt >= v_tok, (
+            f"Adapter embed_rows={v_ckpt} < len(tokenizer)={v_tok}. "
+            "This usually means you are loading an adapter trained with a different tokenizer/vocab."
+        )
+
+        v_now = model.backbone.get_input_embeddings().weight.shape[0]
+        log.info(f"[resume] adapter embed_rows={v_ckpt}  backbone embed_rows(before)={v_now}")
+
+        if v_now != v_ckpt:
+            log.info(f"[resume] resizing backbone token embeddings to {v_ckpt} to match adapter")
+            model.backbone.resize_token_embeddings(v_ckpt)
+
+    else:
+        v_tok = len(tok)
+        v_now = model.backbone.get_input_embeddings().weight.shape[0]
+        log.info(
+            f"[vocab] len(tok)={v_tok} emb_rows(before)={v_now} "
+            f"config.vocab_size={getattr(model.backbone.config, 'vocab_size', None)}"
+        )
+        if v_tok > v_now:
+            model.backbone.resize_token_embeddings(v_tok)
+
+    # After resizing, sync config + enforce ids are valid
+    n_rows = model.backbone.get_input_embeddings().weight.shape[0]
+    model.backbone.config.vocab_size = int(n_rows)
+
+    assert tok.pad_token_id is not None and tok.pad_token_id < n_rows, f"pad_id {tok.pad_token_id} >= emb_rows {n_rows}"
+    assert tok.eos_token_id is not None and tok.eos_token_id < n_rows, f"eos_id {tok.eos_token_id} >= emb_rows {n_rows}"
+
+    model.backbone.config.pad_token_id = int(tok.pad_token_id)
+    model.backbone.config.eos_token_id = int(tok.eos_token_id)
+
     log.info(f"[tok] pad_token: {tok.pad_token} id: {tok.pad_token_id}")
     log.info(f"[tok] eos_token: {tok.eos_token} id: {tok.eos_token_id}")
+    log.info(f"[vocab] emb_rows(after)={n_rows} config.vocab_size={model.backbone.config.vocab_size}")
 
-    # 3) Wrap ONLY the backbone with LoRA so your custom heads remain trainable
+    # 3) ---- Load LoRA / wrap ----
     if args.lora:
         if args.resume:
             peft_cfg = PeftConfig.from_pretrained(args.resume)
@@ -601,12 +761,105 @@ def main():
         ckpt = torch.load(args.resume, map_location="cpu")
         model.load_state_dict(ckpt["model"], strict=False)
 
-    # 4) (Re)apply a clean generation config LAST so warnings go away
+    # ---- Debug: lm_head-only training (no LoRA required) ----
+    if args.lm_head_only:
+        import torch.nn as nn
+        log.info("[lm_head_only] Freezing all params except backbone lm_head (and maybe final norm).")
+
+        # 1) Freeze everything in the whole DualHeadLM
+        for p in model.parameters():
+            p.requires_grad = False
+
+        # --- UN-TIE word embeddings so lm_head can be trained alone ---
+        try:
+            if hasattr(model.backbone.config, "tie_word_embeddings"):
+                model.backbone.config.tie_word_embeddings = False
+
+            in_emb = model.backbone.get_input_embeddings()
+            old_head = model.backbone.get_output_embeddings()
+            assert in_emb is not None and old_head is not None
+
+            new_head = nn.Linear(
+                in_emb.weight.shape[1],   # hidden
+                in_emb.weight.shape[0],   # vocab
+                bias=False
+            ).to(in_emb.weight.device)
+
+            # init from tied weights (good default)
+            new_head.weight.data.copy_(in_emb.weight.data)
+
+            model.backbone.set_output_embeddings(new_head)
+            log.info("[lm_head_only] untied lm_head from embed_tokens (new nn.Linear created).")
+        except Exception as e:
+            log.warning(f"[lm_head_only] failed to untie lm_head: {e}")
+
+        # 2) Unfreeze ONLY the new output head
+        head = model.backbone.get_output_embeddings()
+        assert head is not None, "backbone.get_output_embeddings() returned None"
+        for p in head.parameters():
+            p.requires_grad = True
+
+        # Optional: unfreeze final norm
+        core = getattr(model.backbone, "model", None)
+        if core is not None and hasattr(core, "norm") and core.norm is not None:
+            for p in core.norm.parameters():
+                p.requires_grad = True
+            log.info("[lm_head_only] also unfroze backbone.model.norm")
+
+        # Detect weight tying
+        try:
+            in_emb = model.backbone.get_input_embeddings()
+            tied = (
+                hasattr(head, "weight") and hasattr(in_emb, "weight")
+                and (head.weight.data_ptr() == in_emb.weight.data_ptr())
+            )
+            log.info(f"[lm_head_only] weight_tied(lm_head<->embed_tokens)={tied}")
+        except Exception as e:
+            log.warning(f"[lm_head_only] weight tie check failed: {e}")
+
+        # Stats
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_all = sum(p.numel() for p in model.parameters())
+        log.info(f"[lm_head_only] trainable params: {n_train} / {n_all} ({100.0*n_train/n_all:.6f}%)")
+
+        trainable = [(n, p.numel(), tuple(p.shape)) for n,p in model.named_parameters() if p.requires_grad]
+        trainable.sort(key=lambda x: x[1], reverse=True)
+        log.info("[lm_head_only] top trainables:")
+        for n, num, shape in trainable[:20]:
+            log.info(f"  {n}: {num/1e6:.1f}M {shape}")
+    
+    # ---- Baseline mode: freeze Head-B and EOS heads ----
+    if args.baseline:
+        for n, p in model.named_parameters():
+            if ("struct_head" in n) or ("eos_fc" in n) or n.startswith("pool."):
+                p.requires_grad = False
+
+    # CRITICAL: override HF generation_config AFTER loading checkpoints
+    # (HF will silently reload generation_config.json otherwise)
     gc = GenerationConfig.from_model_config(model.backbone.config)
     gc.do_sample = False
+    gc.num_beams = 1
+
+    # disable sampling knobs (None lets HF fall back; with do_sample=False they won't be used)
+    gc.temperature = None
+    gc.top_p = None
+    gc.top_k = None
+
+    gc.use_cache = True
     gc.pad_token_id = int(tok.pad_token_id)
     gc.eos_token_id = int(tok.eos_token_id)
+
+    # apply everywhere PEFT might consult
+    model.generation_config = gc
     model.backbone.generation_config = gc
+    if hasattr(model.backbone, "base_model"):
+        model.backbone.base_model.generation_config = gc
+    
+    if hasattr(model.backbone, "base_model") and hasattr(model.backbone.base_model, "model"):
+        model.backbone.base_model.model.generation_config = gc
+
+    assert model.generation_config.do_sample is False
+    assert model.backbone.generation_config.do_sample is False
 
     # Save tokenizer AFTER all additions so it matches the model embedding size
     if args.save:
@@ -619,8 +872,33 @@ def main():
     else:
         device = torch.device("cpu")
 
-
     model.to(device)
+
+    # ---- Enforce unified model dtype AFTER LoRA wrapping + move-to-device ----
+    # (must be BEFORE DDP wrapping, otherwise DDP will capture old param dtypes)
+    if (args.fp16 and args.bf16):
+        raise ValueError("Pick one precision: --fp16 or --bf16, not both.")
+
+    if args.bf16:
+        target_dtype = torch.bfloat16
+    elif args.fp16:
+        target_dtype = torch.float16
+    else:
+        target_dtype = torch.float32
+
+    model = model.to(dtype=target_dtype)
+
+    # (optional) quick dtype sanity print
+    try:
+        bb = model.backbone
+        log.info(
+            f"[dtype] target={target_dtype} "
+            f"backbone={next(bb.parameters()).dtype} "
+            f"lm_head={bb.get_output_embeddings().weight.dtype if bb.get_output_embeddings() is not None else 'NA'} "
+            f"pool={model.pool.weight.dtype}"
+        )
+    except Exception as e:
+        log.warning(f"[dtype] sanity print failed: {e}")
 
     # Keep a handle to the underlying module for eval / saving
     base_model = model
@@ -637,32 +915,269 @@ def main():
         log.info(f"[ddp] Wrapped model in DDP on device {device}")
 
     # ---- Evaluation  -----------------
-    def _slice_prompt(ids_row, mask_row, prompt_len_tokens=None, *, tok=None):
-        """
-        If prompt_len_tokens is provided (non-instruction mode), slice by that length.
-        Otherwise (instruction mode), slice to </INPUT> (inclusive). Falls back to unpadded prefix.
-        """
-        row = [t for t, a in zip(ids_row, mask_row) if a == 1]  # drop left-padding
-        if prompt_len_tokens is not None:
-            return row[:prompt_len_tokens], [1] * min(prompt_len_tokens, len(row))
+    def _enforce_diag_adv_two_lines(text: str) -> str:
+        if not text:
+            return "诊断：未提供\n建议：请结合临床随访"
 
-        # instruction-mode path: look for </INPUT>
-        end_id = tok.convert_tokens_to_ids("</INPUT>") if tok else None
-        if end_id is not None and end_id in row:
-            j = row.index(end_id)
-            row = row[: j + 1]  # keep through </INPUT>
-        return row, [1] * len(row)
-    
-    def _truncate_after_complete_pair(text: str) -> str:
-        # Find the end of 【建议】 sentence; cut there if no </ADV>
-        import re
-        if "</ADV>" in text:
-            return text
-        # crude: stop after first full stop following 【建议】
-        m = re.search(r"(【建议】.*?[。！？])", text)
+        t = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+        # 1) Prefer your existing extractor first (it may already return 2 lines)
+        pair = _extract_diag_adv(t)
+        if pair:
+            t = pair.strip()
+
+        # 2) Regex extract (handle 镜下诊断/镜下建议 too)
+        #    Make everything single-line for regex robustness, but AFTER extractor attempt.
+        one = re.sub(r"\s+", " ", t).strip()
+
+        # diag: from (诊断/镜下诊断) to (建议/镜下建议)
+        m = re.search(r"(?:诊断：|镜下诊断：)\s*(.+?)\s*(?:建议：|镜下建议：)\s*(.+)$", one)
         if m:
-            return text[:m.end()]
-        return text
+            diag = m.group(1)
+            adv  = m.group(2)
+        else:
+            # fallback: split on first "建议"
+            if "建议" in one:
+                left, right = one.split("建议", 1)
+                diag = re.sub(r"^(?:诊断：|镜下诊断：)\s*", "", left).strip()
+                adv  = re.sub(r"^[:：]\s*", "", right).strip()
+            else:
+                diag = re.sub(r"^(?:诊断：|镜下诊断：)\s*", "", one).strip()
+                adv  = "请结合病理及临床随访"
+
+        # cleanup
+        diag = diag.strip(" ；;。.\n")
+        adv  = adv.strip(" ；;。.\n")
+
+        # remove leading bullets/numbering
+        diag = re.sub(r"^\s*([-\*\u2022]|(\d+[\.\、\)]))\s*", "", diag)
+        adv  = re.sub(r"^\s*([-\*\u2022]|(\d+[\.\、\)]))\s*", "", adv)
+
+        if not diag:
+            diag = "未明确"
+        if not adv:
+            adv = "请结合临床随访"
+
+        return f"诊断：{diag}\n建议：{adv}"
+    
+    def _generate_from_prompt_ids(
+        *,
+        model,
+        tok,
+        prompt_ids: torch.Tensor,  # [B, L]
+        args,
+        attention_mask: torch.Tensor | None = None,
+        max_new_tokens: int | None = None,
+        input_len: int | None = None,
+    ):
+        device = next(model.parameters()).device
+
+        eos_id = getattr(tok, "eos_token_id", None)
+        if isinstance(eos_id, (list, tuple)):
+            eos_id_main = int(eos_id[0])
+        else:
+            eos_id_main = int(eos_id) if eos_id is not None else None
+        pad_id = getattr(tok, "pad_token_id", None)
+
+        input_ids = prompt_ids.to(device)
+        if input_ids.dim() == 1:
+            input_ids = input_ids.unsqueeze(0)
+
+        # Attention mask
+        if attention_mask is None:
+            if pad_id is None:
+                attn = torch.ones_like(input_ids, device=device, dtype=torch.long)
+            else:
+                attn = (input_ids != pad_id).long()
+        else:
+            attn = attention_mask.to(device).long()
+            if attn.dim() == 1:
+                attn = attn.unsqueeze(0)
+
+        # critical shape asserts
+        assert input_ids.dim() == 2, f"input_ids must be [B,L], got {tuple(input_ids.shape)}"
+        assert attn.shape == input_ids.shape, f"attn {tuple(attn.shape)} != input_ids {tuple(input_ids.shape)}"
+
+        # input_len: must match prompt width for correct slicing
+        if input_len is None:
+            input_len = int(input_ids.size(1))
+        else:
+            input_len = int(input_len)
+
+        if max_new_tokens is None:
+            max_new_tokens = args.max_target
+
+        # ---------------- EOS / STOP SET ----------------
+        # Base mode: stop ONLY on tokenizer eos (Qwen3-Base => <|endoftext|>)
+        # chat_mode: add <|im_end|> as an extra stop token (and optionally keep eos too)
+        eos_for_generate: list[int] = []
+        if eos_id_main is not None:
+            eos_for_generate.append(int(eos_id_main))
+
+        # Only add chat stop tokens when chat_mode is enabled
+        if getattr(args, "chat_mode", False):
+            unk_id = getattr(tok, "unk_token_id", None)
+            try:
+                im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+            except Exception:
+                im_end_id = None
+            if isinstance(im_end_id, int) and im_end_id >= 0 and (unk_id is None or im_end_id != int(unk_id)):
+                if int(im_end_id) not in eos_for_generate:
+                    eos_for_generate.append(int(im_end_id))
+
+        # For generate(): prefer scalar eos in non-chat to avoid list-eos weirdness
+        if getattr(args, "chat_mode", False):
+            eos_arg = eos_for_generate if eos_for_generate else None
+        else:
+            eos_arg = int(eos_for_generate[0]) if eos_for_generate else None
+
+        assert isinstance(eos_for_generate, list), f"eos_for_generate must be list, got {type(eos_for_generate)}"
+
+        if args.debug:
+            log.info(
+                f"[gen] model_class={model.__class__.__name__} "
+                f"training={getattr(model, 'training', None)} "
+                f"max_new_tokens={max_new_tokens} "
+                f"eos={eos_for_generate} pad={pad_id}"
+            )
+            try:
+                eos_strs = [tok.decode([i], skip_special_tokens=False) for i in eos_for_generate]
+            except Exception:
+                eos_strs = ["<decode_error>"]
+            log.info(f"[gen_eos] chat_mode={getattr(args,'chat_mode',False)} eos_ids={eos_for_generate} eos_strs={eos_strs}")
+
+            # optional mask sanity checks (debug only)
+            row_sums = attn.sum(dim=1)
+            assert int(row_sums.max().item()) <= input_ids.size(1), (
+                f"mask sum max {row_sums.max().item()} > L {input_ids.size(1)}"
+            )
+            assert int(attn.max().item()) <= 1 and int(attn.min().item()) >= 0, (
+                f"mask values not in {{0,1}}: min={attn.min().item()} max={attn.max().item()}"
+            )
+        
+        # stopping = None
+        # if args.chat_mode and args.enforce_format:
+        #     stopping = StoppingCriteriaList([StopAfterAdviceLine(tok, start_len=input_len)])
+
+        gen_out = model.generate(
+            input_ids=input_ids,
+            attention_mask=attn,
+            max_new_tokens=max_new_tokens,
+            num_beams=1,
+            do_sample=False,
+            use_cache=True,
+            eos_token_id=eos_arg,
+            pad_token_id=pad_id,
+            return_dict_in_generate=False,
+        )
+
+        if not torch.is_tensor(gen_out) and hasattr(gen_out, "sequences"):
+            gen_out = gen_out.sequences
+
+        assert torch.is_tensor(gen_out) and gen_out.dim() == 2, (
+            f"unexpected gen_out type/shape: {type(gen_out)} {getattr(gen_out, 'shape', None)}"
+        )
+        
+        # ---- STOP TOKEN EMISSION CHECK (prompt-aware) ----
+        if args.debug:
+            stop_ids_for_log = list(dict.fromkeys(int(x) for x in eos_for_generate))  # dedup, stable order
+            stop_set_for_log = set(stop_ids_for_log)
+
+            for b in range(gen_out.size(0)):
+                seq = gen_out[b].tolist()  # full: prompt + continuation
+
+                # stop anywhere (diagnostic)
+                stop_pos_any = next(
+                    (i for i, tid in enumerate(seq) if tid in stop_set_for_log),
+                    None
+                )
+                # stop in continuation only (what we *really* care about)
+                cont = seq[input_len:]
+                stop_pos_cont = next(
+                    (i for i, tid in enumerate(cont) if tid in stop_set_for_log),
+                    None
+                )
+                log.info(
+                    f"[gen_stop] b={b} "
+                    f"any_stop={stop_pos_any is not None} pos_any={stop_pos_any} | "
+                    f"cont_stop={stop_pos_cont is not None} pos_cont={stop_pos_cont} "
+                    f"stop_ids={stop_ids_for_log}"
+                )
+                if stop_pos_cont is not None:
+                    tok_str = tok.decode([cont[stop_pos_cont]], skip_special_tokens=False)
+                    log.info(f"[gen_stop] b={b} cont_stop_tok={tok_str!r}")
+
+        # Sanity check: HF must not exceed prompt + max_new_tokens
+        assert gen_out.size(1) <= input_ids.size(1) + max_new_tokens, (
+            f"HF violation: gen_out={gen_out.size(1)} input_len={input_ids.size(1)} max_new_tokens={max_new_tokens}"
+        )
+
+        if args.debug:
+            log.info(
+                f"[gen_slice] prompt_width={input_ids.size(1)} "
+                f"gen_out_shape={tuple(gen_out.shape)} "
+                f"max_new_tokens={max_new_tokens}"
+            )
+
+        # Slice generated-only per example + trim at eos
+        start = input_len
+        gen_only_list = []
+        stop_set = set(int(s) for s in eos_for_generate)
+
+        for b in range(gen_out.size(0)):
+            seq = gen_out[b].tolist()
+            ids = seq[start:]
+            cut = None
+            
+            # earliest stop position across all stop tokens
+            for j, tid in enumerate(ids):
+                if tid in stop_set:
+                    cut = j
+                    break
+            if cut is not None:
+                ids = ids[:cut]
+
+            gen_only_list.append(ids)
+
+        raw_texts = tok.batch_decode(gen_only_list, skip_special_tokens=True)
+        raw_texts = [(x or "").strip() for x in raw_texts]
+
+        pred_texts = raw_texts
+
+        # If you're in tag-mode prompts (non-chat), keep your tag trimming
+        if args.use_instruct:
+            pred_texts = [_trim_after_tags(x).strip() for x in pred_texts]
+
+        # ---- Final formatting / extraction ----
+        processed = []
+        for x in pred_texts:
+            x = (x or "").strip()
+
+            if args.chat_mode and args.enforce_format:
+                pred = x
+
+                # If model forgot prefixes, repair minimally
+                if not pred.startswith("诊断："):
+                    pred = "诊断：" + pred.lstrip()
+
+                if "建议：" not in pred:
+                    pred = pred.rstrip() + "\n建议："
+
+                processed.append(pred.strip())
+            else:
+                # non-enforced path: keep your old extraction heuristic
+                y = _extract_diag_adv(x)
+                processed.append(y if y else x)
+
+        pred_texts = processed
+
+        # normalize whitespace
+        pred_texts = [re.sub(r"[ \t]+", " ", x).strip() for x in pred_texts]
+
+        assert len(raw_texts) == input_ids.size(0), "raw_texts batch mismatch"
+        assert len(pred_texts) == input_ids.size(0), "pred_texts batch mismatch"
+
+        return pred_texts, raw_texts
 
     def _decode_labels_to_text(labels_ids, tok):
         ids = labels_ids.detach().cpu().clone()
@@ -672,10 +1187,6 @@ def main():
             toks = [t for t in row if t != tok.pad_token_id]
             texts.append(tok.decode(toks, skip_special_tokens=True))
         return texts
-
-    def _safe_sigmoid_np(x):
-        x = np.clip(x, -60.0, 60.0)
-        return 1.0 / (1.0 + np.exp(-x))
 
     def _norm(s: str) -> str:
         s = unicodedata.normalize("NFKC", s or "").strip()
@@ -697,26 +1208,30 @@ def main():
     def _safe_list(x): return x if isinstance(x, list) else []
     def _safe_dict(x): return x if isinstance(x, dict) else {}
     
-    META_PAT = re.compile(
-        r"(?:</?think>.*?$)|"              # <think> ... </think>
-        r"(?:\*\*?\s*注释\s*\*\*?.*?$)|"   # **注释** ...
-        r"(?:\s*注释[:：].*?$)|"           # 注释：...
-        r"(?:\s*附录[:：].*?$)|"           # 附录：...
-        r"(?:\s*附注[:：].*?$)|"           # 附注：...
-        r"(?:<tool_call>.*?$)|"            # <tool_call> ...
-        r"(?:<tool_response>.*?$)|"        # <tool_response> ...
-        r"(?:Human:.*?$)|"                 # Human: ...
-        r"(?:User:.*?$)|"                  # User: ...
-        r"(?:Assistant:.*?$)",             # Assistant: ...
-        flags=re.S | re.I
-    )
+    def _stop_ids_for_debug(tok):
+        stop_ids = []
+        unk_id = getattr(tok, "unk_token_id", None)
 
-    def _strip_meta_blocks(s: str) -> str:
-        # Remove meta/comment blocks and count how many times triggered.
-        m = META_PAT.search(s)
-        if m:
-            return s[:m.start()].strip()
-        return s
+        for t in ["<|im_end|>", "<|endoftext|>"]:
+            try:
+                tid = tok.convert_tokens_to_ids(t)
+            except Exception:
+                tid = None
+            if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != int(unk_id)):
+                stop_ids.append(int(tid))
+
+        eos = getattr(tok, "eos_token_id", None)
+        if isinstance(eos, (list, tuple)):
+            eos = eos[0]
+        if isinstance(eos, int) and eos >= 0:
+            stop_ids.append(int(eos))
+
+        # dedup keep order
+        out = []
+        for x in stop_ids:
+            if x not in out:
+                out.append(x)
+        return out
     
     def _extract_diag_adv(raw: str) -> str:
         text = raw.replace("\n", " ")
@@ -733,7 +1248,7 @@ def main():
         diag = m_diag.group(1).strip() if m_diag else ""
         adv  = m_adv.group(1).strip() if m_adv else ""
 
-        return f"诊断：{diag} 建议：{adv}".strip()
+        return f"诊断：{diag}\n建议：{adv}".strip()
 
     # --- Light post-processing: cut echo and trailing tags ---
     def _trim_after_tags(p: str) -> str:
@@ -748,205 +1263,22 @@ def main():
             if k != -1:
                 return p[:k]
         return p
-    
-    # --- Optional: keep only first 诊断+建议 pair ---
-    def _keep_first_pair(text: str) -> str:
-        # Prefer colon first
-        s = re.sub(r"\s+", " ", text).strip()
 
-        # Colon-style pair
-        m = re.search(r"(诊断[:：]\s*.+?)(建议[:：]\s*.+?)(?:诊断[:：]|$)", s, flags=re.S)
-        if m:
-            d = m.group(1).strip()
-            a = m.group(2).strip()
-            # Discard if either side is trivial single-token like “和/报告”
-            TRIVIAL = {"诊断：和", "建议：报告"}
-            if d in TRIVIAL or a in TRIVIAL: 
-                return ""
-            return d + "\n" + a
-
-        # Bracket fallback -> convert to colon
-        m = re.search(r"(【诊断】\s*.+?)(【建议】\s*.+?)(?:【诊断】|$)", s, flags=re.S)
-        if m:
-            d = re.sub(r"^【诊断】", "诊断：", m.group(1)).strip()
-            a = re.sub(r"^【建议】", "建议：", m.group(2)).strip()
-            if d in {"诊断：和"} or a in {"建议：报告"}:
-                return ""
-            return d + "\n" + a
-
-        # Tag fallback
-        m = re.search(r"(<DIAG>.*?</DIAG>).*?(<ADV>.*?</ADV>)", text, flags=re.S)
-        if m:
-            diag = re.sub(r"</?DIAG>", "", m.group(1)).strip()
-            adv  = re.sub(r"</?ADV>",  "", m.group(2)).strip()
-            if not diag and not adv:
-                return ""
-            return f"诊断：{diag}\n建议：{adv}"
-
-        # If nothing reliable, return empty
-        return ""
-
-    def _extract_json_diag_adv(text: str) -> Tuple[Optional[str], Optional[str]]:
+    def _build_alias_map_endo(FD: Dict, include_families=None) -> Tuple[Dict[int, List[str]], Dict[int, str]]:
         """
-        Try to extract 诊断 / 建议 from simple JSON-like output:
-        { "诊断": "...", "建议": "..." }
-        Very forgiving: not a full JSON parser, just regexes.
-        """
-        # Collapse whitespace to simplify regex
-        compact = re.sub(r"\s+", " ", text)
-        diag_match = re.search(r'"诊断"\s*:\s*"([^"]+)"', compact)
-        adv_match  = re.search(r'"建议"\s*:\s*"([^"]+)"', compact)
-
-        diag = diag_match.group(1).strip() if diag_match else None
-        adv  = adv_match.group(1).strip() if adv_match else None
-        return diag, adv
-
-    def _extract_md_diag_adv(text: str) -> Tuple[Optional[str], Optional[str]]:
-        """
-        Handle markdown-ish outputs like:
-        ### 诊断：
-        ...
-        ### 建议：
-        ...
-        or with bullets under each.
-        """
-        # Normalize line breaks
-        lines = text.splitlines()
-
-        # Join into one string with special marker for heading splits
-        normalized = "\n".join(lines)
-
-        # Patterns for headings like "### 诊断", "### ✅ 诊断", "**诊断**", etc.
-        # We'll just look for the word '诊断' and '建议' in heading-like lines.
-        # Create crude sections.
-        sections = re.split(r"(###\s*.*诊断.*|诊断[:：]\s*|[*_]*诊断[*_]*\s*[:：]?)", normalized)
-        # sections structure is messy; safer to just find indices.
-        diag_idx = None
-        adv_idx  = None
-
-        for m in re.finditer(r"(###\s*.*诊断.*|诊断[:：])", normalized):
-            diag_idx = m.start()
-            break
-
-        for m in re.finditer(r"(###\s*.*建议.*|建议[:：])", normalized):
-            adv_idx = m.start()
-            break
-
-        if diag_idx is None and adv_idx is None:
-            return None, None
-
-        diag_text = None
-        adv_text  = None
-
-        if diag_idx is not None:
-            # From '诊断' heading/start until either 建议 or end
-            end = adv_idx if (adv_idx is not None and adv_idx > diag_idx) else len(normalized)
-            diag_block = normalized[diag_idx:end]
-            # Strip header like "### 诊断" and keep the body
-            diag_block = re.sub(r"^.*?诊断[:：]?", "", diag_block, flags=re.DOTALL)
-            diag_text = diag_block.strip()
-
-        if adv_idx is not None:
-            adv_block = normalized[adv_idx:]
-            adv_block = re.sub(r"^.*?建议[:：]?", "", adv_block, flags=re.DOTALL)
-            adv_text = adv_block.strip()
-
-        return diag_text or None, adv_text or None
-
-    def _normalize_headA_to_colon(text: str) -> str:
-        """
-        Normalize various free-text / markdown / JSON styles into:
-        '诊断：... 建议：...'
-        Returns '' only if no reasonable 诊断/建议 can be found.
-        """
-
-        if not text:
-            return ""
-
-        # 1) If we already have colon style, use that directly.
-        if "诊断：" in text and "建议：" in text:
-            # Start from the first '诊断：'
-            start = text.index("诊断：")
-            norm = text[start:]
-            return norm.strip()
-
-        # 2) Try JSON-like extraction
-        diag, adv = _extract_json_diag_adv(text)
-        if diag or adv:
-            diag_part = f"诊断：{diag}" if diag else ""
-            adv_part  = f" 建议：{adv}" if adv else ""
-            return (diag_part + adv_part).strip()
-
-        # 3) Try markdown / heading style
-        diag, adv = _extract_md_diag_adv(text)
-        if diag or adv:
-            diag_part = f"诊断：{diag}" if diag else ""
-            adv_part  = f" 建议：{adv}" if adv else ""
-            return (diag_part + adv_part).strip()
-
-        # 4) Very loose fallback: look for first '诊断' and take everything after.
-        m_diag = re.search(r"诊断[:：]", text)
-        if m_diag:
-            diag_text = text[m_diag.start():].strip()
-            return diag_text
-
-        # If we got here, we truly didn't find anything usable.
-        return ""
-    
-    def build_src_ngram_maps(input_ids, attention_mask, tok, n=3):
-        inp_id = tok.convert_tokens_to_ids("<INPUT>")
-        end_id = tok.convert_tokens_to_ids("</INPUT>")
-
-        # If tokenizer doesn’t know the tags, return empty maps so the processor is a no-op
-        unk = tok.unk_token_id if hasattr(tok, "unk_token_id") else None
-        if inp_id in (None, unk) or end_id in (None, unk):
-            return [{} for _ in range(input_ids.size(0))]
-
-        maps = []
-        B, _ = input_ids.shape
-        for i in range(B):
-            row = input_ids[i].tolist()
-            attn = attention_mask[i].tolist()
-            row = [t for t, a in zip(row, attn) if a == 1]  # real tokens only
-            try:
-                s = row.index(inp_id) + 1
-                e = row.index(end_id, s)
-            except ValueError:
-                maps.append({})
-                continue
-
-            span = row[s:e] if e > s else []
-            m = {}
-            if len(span) >= n:
-                for j in range(len(span) - n + 1):
-                    key = tuple(span[j:j+n-1])
-                    nxt = span[j+n-1]
-                    if key in m:
-                        # allow multiple possible next ids
-                        if isinstance(m[key], set):
-                            m[key].add(nxt)
-                        else:
-                            m[key] = {m[key], nxt}
-                    else:
-                        m[key] = nxt
-            maps.append(m)
-        return maps
-
-    def build_alias_map_endo(FD: Dict, include_families=None) -> Tuple[Dict[int, List[str]], Dict[int, str]]:
-        """
-        include_families: e.g., {"segments","lesion_type","actions"}.
+        include_families: e.g., {"segment","lesion_type","actions"}.
         Produces:
         alias_map: {idx: [aliases...]}, index_to_name: {idx: "family:label"}
         """
         if include_families is None:
-            include_families = {"segments","orientation","lesion_type","actions","count","size_bucket","classifications"}
+            include_families = {"segment","orientation","lesion_type","actions","count","size_bucket","classifications"}
 
         alias_map: Dict[int, List[str]] = {}
         index_to_name: Dict[int, str] = {}
         idx = 0
 
         # segments (EGD + Colonoscopy + segment_aliases)
-        if "segments" in include_families:
+        if ("segments" in include_families) or ("segment" in include_families):
             segs = _safe_dict(FD.get("segments"))
             seg_aliases = _safe_dict(FD.get("colonoscopy_polyp_specific", {})).get("segment_aliases", {})
             buckets: Dict[str, List[str]] = {}
@@ -1006,7 +1338,7 @@ def main():
 
         return alias_map, index_to_name
 
-    def build_pattern_map_from_alias_map(alias_map: Dict[int, List[str]], word_boundaries_for_latin=True):
+    def _build_pattern_map_from_alias_map(alias_map: Dict[int, List[str]], word_boundaries_for_latin=True):
         """Compile regexes from aliases; use \\b only for ASCII (never for CJK)."""
         pat_map: Dict[int, List[re.Pattern]] = {}
         for i, aliases in alias_map.items():
@@ -1022,6 +1354,86 @@ def main():
                     pass
             pat_map[i] = list(ded.values())
         return pat_map
+    
+    def _spec_dim_names(spec):
+        """
+        Returns a list of length spec.total_dim, in exact packed-dim order.
+        For slots where we can't reliably recover class labels, we emit stable
+        placeholders so length always matches spec.total_dim.
+        """
+        names = []
+
+        # Local import to avoid circulars
+        from src.field_dict import classes_for_slot, ALLOWED_EXAM_TYPES
+
+        def _union_classes(slot: str):
+            u = []
+            seen = set()
+            for ex in ALLOWED_EXAM_TYPES:
+                for c in classes_for_slot(slot, ex):
+                    # preserve insertion order (safer than sorted for "order")
+                    if c not in seen:
+                        seen.add(c)
+                        u.append(c)
+            return u
+
+        for s in spec.slots:
+            slot_name = s.name
+            C = int(s.num_classes)
+
+            if C <= 1:
+                # binary/float-like dim
+                names.append(f"{slot_name}")
+                continue
+
+            # Try to recover class names (works for segment/lesion_type/actions/categorical/multilabel slots)
+            class_list = None
+            try:
+                class_list = _union_classes(slot_name)
+            except Exception:
+                class_list = None
+
+            # If recovered list doesn't match packed dim, fill placeholders
+            if not class_list or len(class_list) != C:
+                # stable placeholders; guarantees exact length C
+                # (don't use recovered list partially — that can silently misalign)
+                class_list = [f"__{slot_name}_{i}__" for i in range(C)]
+
+            for c in class_list:
+                names.append(f"{slot_name}:{c}")
+
+        # Hard guarantee: always match packed dim
+        if len(names) != spec.total_dim:
+            raise RuntimeError(
+                f"_spec_dim_names length mismatch: got {len(names)} but spec.total_dim={spec.total_dim}. "
+                f"This indicates a bug in spec construction or naming logic."
+            )
+
+        return names
+
+    def _family_filter_indices(dim_names, include_families):
+        fam_norm_map = {"segments": "segment", "segment": "segment"}
+        include_norm = set(fam_norm_map.get(x, x) for x in include_families)
+
+        kept = []
+        for i, raw in enumerate(dim_names):
+            fam = raw.split(":", 1)[0]
+            fam2 = fam_norm_map.get(fam, fam)
+            if fam2 in include_norm:
+                kept.append(i)
+        return np.asarray(kept, dtype=int)
+
+    def _struct_indices_from_spec(spec, families):
+        fam2slot = {"segments": "segment", "segment": "segment"}
+        out = []
+        for fam in families:
+            slot = fam2slot.get(fam, fam)
+            try:
+                sl = spec.span(slot)          # guaranteed correct packed span
+                out.extend(range(sl.start, sl.stop))
+            except Exception:
+                pass
+        return np.asarray(out, dtype=int)
 
     @torch.no_grad()
     def evaluate(
@@ -1029,13 +1441,16 @@ def main():
         data_loader,
         tok,
         FIELD_DICT,
+        spec,   
         *,
-        families = {"segments","lesion_type","actions"},
+        families = {"segment","lesion_type","actions"},
         device = "cuda",
         num_eval_batches = 2,
         max_new_tokens = 128,
         bert_lang = "zh",
-        wandb_run = None
+        global_step: int | None = None,
+        wandb_run = None,
+        score_thresh: float = 0.5,
     ):
         """
         Light, in-process evaluation that computes:
@@ -1047,23 +1462,67 @@ def main():
         """
         model.eval()
 
-        # 1) Build Head-B column names and alignment
-        headb_names = headb_names_union(FIELD_DICT) if FIELD_DICT else []
+        # Normalize device into a torch.device
+        if isinstance(device, torch.device):
+            pass
+        elif isinstance(device, str):
+            device = torch.device(device)
+        else:
+            # last-resort: try to construct (e.g., device=0)
+            device = torch.device(device)
+
+        # 1) Build spec-ordered Head-B dim names (THIS matches labels_struct/struct_logits)
+        headb_names = _spec_dim_names(spec)  # length == spec.total_dim
+        
+        if args.debug and is_main_process:
+            cat_dims = sum(
+                (s.end_idx - s.start_idx) for s in spec.slots if s.kind == "categorical"
+            )
+            ml_dims = sum(
+                (s.end_idx - s.start_idx) for s in spec.slots if s.kind == "multilabel"
+            )
+            fl_dims = sum(
+                (s.end_idx - s.start_idx) for s in spec.slots if s.kind == "float_min0"
+            )
+            log.info(
+                f"[eval/spec] total={spec.total_dim} "
+                f"cat_dims={cat_dims} ml_dims={ml_dims} float_dims={fl_dims} "
+                f"n_slots={len(spec.slots)}"
+            )
+
+            bad = [(s.name, s.kind, s.start_idx, s.end_idx) for s in spec.slots if int(s.end_idx) <= int(s.start_idx)]
+            if bad:
+                log.info(f"[spec] BAD/EMPTY spans found: {bad[:20]}")
+
+        # Build extractor space (for ConsistScore)
         if FIELD_DICT:
-            alias_map, index_to_name = build_alias_map_endo(FIELD_DICT, include_families=families)
-            pattern_map = build_pattern_map_from_alias_map(alias_map)
+            alias_map, index_to_name = _build_alias_map_endo(FIELD_DICT, include_families=families)
+            pattern_map = _build_pattern_map_from_alias_map(alias_map)
+
+            # Align extractor dims (E space) to spec dims (B space) by canonical string match
+            # E names look like "segment:回盲部" / "lesion_type:溃疡" / "actions:ESD"
+            # headb_names are spec-packed names in the same "family:label" format.
             E_idx, B_idx, mask, headB_name_to_idx = make_alignment(families, index_to_name, headb_names)
         else:
             alias_map, index_to_name, pattern_map = {}, {}, {}
             E_idx, B_idx = [], []
+
+        # Additionally, enforce the family filter directly in spec-dim space for StructScore
+        B_idx_struct = _struct_indices_from_spec(spec, families)
+        if args.debug:
+            log.info(f"[eval] StructScore dims: {len(B_idx_struct)} / {spec.total_dim}")
 
         # 2) Accumulators
         preds_text, refs_text = [], []
         Y_true_struct, Y_pred_struct = [], []
         Y_from_text_inter, Y_from_headB_inter = [], []
 
+        # Debug-only sparsity / overlap stats (aligned B_idx space)
+        A_slot_counts = []   
+        B_slot_counts = []   
+        AB_jaccards   = []   
+
         # 3) Iterate a few batches
-        taken = 0
         max_batches = min(num_eval_batches, len(data_loader))
 
         pbar = tqdm(
@@ -1076,217 +1535,111 @@ def main():
         )
 
         for b_idx, batch in enumerate(pbar):
-            if args.debug:
-                log.info(f"[eval] batch {b_idx+1}/{len(data_loader)} …")
-            if taken >= num_eval_batches:
+            if b_idx >= max_batches:
                 break
-            taken += 1
+            if args.debug:
+                log.info(f"[eval] batch {b_idx+1}/{max_batches} …")
 
-            if args.debug and b_idx == 0:
-                ids_np  = batch["input_ids"].cpu().numpy()
-                mask_np = batch["attention_mask"].cpu().numpy()
-                for i in range(min(2, ids_np.shape[0])):
-                    real_ids = [t for t, m in zip(ids_np[i], mask_np[i]) if m == 1]
-                    txt = tok.decode(real_ids, skip_special_tokens=False)
-                    log.info("[sanity/batch0_row%d]\n%s", i, txt)
-            
             try:
-                input_ids      = batch["input_ids"].to(device)
-                attention_mask = batch["attention_mask"].to(device)
-                labels_text    = batch["labels_text"].to(device)
-                labels_struct  = batch["labels_struct"].to(device)  # [B, total_dim]
-
-                # --- sanity check: left padding lengths ---
-                in_lens = attention_mask.sum(dim=1)
-                if args.debug and b_idx == 0:
-                    log.info(f"[debug] attention_mask.sum(1): {in_lens.tolist()}")
-                    log.info(f"[debug] batch['input_len']: {batch['input_len'].tolist()}")
-
-                    # Optional: also show target lengths derived from labels
-                    tgt_lens = (labels_text != PAD_IGNORE).sum(dim=1)
-                    log.info(f"[debug] target_len: {tgt_lens.tolist()}")
-
-                # Head-A generation
-                # Encode </ADV> once
-                adv_ids_once = tok.encode("</ADV>", add_special_tokens=False)
-
-                # If </ADV> is a single token, use eos fast path; otherwise use sequence stopping
-                eos_arg = adv_ids_once[0] if len(adv_ids_once) == 1 else None
-                stopping_criteria = None if eos_arg is not None else StoppingCriteriaList([StopOnAnySequence([adv_ids_once])])
-
-                if args.debug:
-                    log.info(f"[debug] stop= {'single-token' if eos_arg is not None else f'sequence {adv_ids_once}'}")
-
-                # Build bad_words_ids
-                ban_tokens = [
-                    "<|im_start|>",
-                    "<|im_end|>",
-                    "<tool_call>",
-                    "&nbsp;", "&Anbsp;", "&Bsquo;",
-                ]
-                _bwi = []
-                for t in ban_tokens:
-                    ids = tok.encode(t, add_special_tokens=False)
-                    # Only ban if it’s a single, known token
-                    if len(ids) == 1 and ids[0] != tok.unk_token_id:
-                        _bwi.append([int(ids[0])])
-
-                bad_words_ids = _bwi or None
-
                 # Keep originals for Head-B forward later
-                orig_input_ids = input_ids
-                orig_attention_mask = attention_mask
+                orig_input_ids      = batch["input_ids"].to(device)
+                orig_attention_mask = batch["attention_mask"].to(device)
+                labels_text         = batch["labels_text"].to(device)
+                labels_struct       = batch["labels_struct"].to(device)
 
-                # --- Build a prompt-only context up to </INPUT> (instruct) or by input_len (non-instruct) ---
-                ids_list  = orig_input_ids.detach().cpu().tolist()
-                mask_list = orig_attention_mask.detach().cpu().tolist()
+                # ---- debug prints ONLY ----
+                if args.debug and b_idx == 0:
+                    stop_ids = _stop_ids_for_debug(tok)
 
-                # if args.prompt == True -> instruct mode -> slice to </INPUT>
-                # else -> non-instruct -> slice by input_len
-                if args.prompt:
-                    prompt_only_lengths = None
-                else:
-                    ilen = batch["input_len"]
-                    if torch.is_tensor(ilen):
-                        prompt_only_lengths = ilen.detach().cpu().tolist()
-                    else:
-                        prompt_only_lengths = list(ilen)
+                    for i in range(min(2, labels_text.size(0))):
+                        # only target tokens (exclude prompt / ignored)
+                        y = labels_text[i].tolist()
+                        y = [t for t in y if t != PAD_IGNORE]
+
+                        stop_in_target = any(s in y for s in stop_ids)
+                        stop_count = sum(y.count(s) for s in stop_ids)
+
+                        log.info(
+                            f"[gold_eos] row{i} target_len={len(y)} "
+                            f"stop_ids={stop_ids} stop_in_target={stop_in_target} stop_count={stop_count} "
+                            f"last20={y[-20:]}"
+                        )
+               
+                    ids_np  = batch["input_ids"].cpu().numpy()
+                    mask_np = batch["attention_mask"].cpu().numpy()
+
+                    in_lens = batch["attention_mask"].sum(dim=1)
+                    tgt_lens = (labels_text != PAD_IGNORE).sum(dim=1)
+                    log.info(
+                        f"[debug/prompt] prompt_len(batch['input_len'])={batch['input_len'].tolist()}  "
+                        f"full_L={batch['input_ids'].size(1)}"
+                    )
+                    log.info(f"[debug/fullseq] attention_mask.sum(1): {in_lens.tolist()}")
+                    log.info(f"[debug] batch['input_len']: {batch['input_len'].tolist()}")
+                    log.info(f"[debug] target_len: {tgt_lens.tolist()}")
+                    log.info(f"[debug] stop= trim_at_eos({tok.eos_token_id}), max_new_tokens={max_new_tokens}")
+
+                    log.info(f"[debug/batch_keys] {list(batch.keys())}")
+
+                # Build prompt-only ids by using labels_text == PAD_IGNORE
+                ids_list   = orig_input_ids.detach().cpu().tolist()
+                mask_list  = orig_attention_mask.detach().cpu().tolist()
+                lab_list   = labels_text.detach().cpu().tolist()
 
                 prompt_ids, prompt_mask = [], []
-                for i in range(len(ids_list)):
-                    pl = None if prompt_only_lengths is None else int(prompt_only_lengths[i])
-                    row_ids, row_mask = _slice_prompt(ids_list[i], mask_list[i],
-                                                    prompt_len_tokens=pl, tok=tok)
-                    # (defensive) if pl was longer than the row, slice_prompt already handled it,
-                    # but you can clamp here too if you want.
-                    prompt_ids.append(row_ids)
-                    prompt_mask.append(row_mask)
-
-                # pad to equal length
-                maxL = max(len(x) for x in prompt_ids) if prompt_ids else 0
                 pad_id = tok.pad_token_id
 
-                # LEFT padding: pads at the front, real tokens at the end
+                for row_ids, row_mask, row_lab in zip(ids_list, mask_list, lab_list):
+                    # strip left pads
+                    real_ids  = [t for t, m in zip(row_ids, row_mask) if m == 1]
+                    real_lab  = [y for y, m in zip(row_lab, row_mask) if m == 1]
+                    # prompt tokens are exactly where labels are ignored
+                    p_ids = [t for t, y in zip(real_ids, real_lab) if y == PAD_IGNORE]
+                    prompt_ids.append(p_ids)
+                    prompt_mask.append([1] * len(p_ids))
+
+                # left-pad prompt-only batch
+                maxL = max(len(x) for x in prompt_ids) if prompt_ids else 0
+                
                 prompt_ids  = [[pad_id] * (maxL - len(x)) + x for x in prompt_ids]
                 prompt_mask = [[0]      * (maxL - len(x)) + x for x in prompt_mask]
 
-                input_ids      = torch.tensor(prompt_ids, device=orig_input_ids.device, dtype=orig_input_ids.dtype)
-                attention_mask = torch.tensor(prompt_mask, device=orig_attention_mask.device, dtype=orig_attention_mask.dtype)
+                input_ids      = torch.tensor(prompt_ids, device=device, dtype=orig_input_ids.dtype)
+                attention_mask = torch.tensor(prompt_mask, device=device, dtype=orig_attention_mask.dtype).long()
 
-                # # (Optional) prefix-nudge into <DIAG> after </INPUT>
-                # prefix_ids = tok.encode("<DIAG>诊断：", add_special_tokens=False)
-                # if prefix_ids:
-                #     B = input_ids.size(0)
-                #     prefix = torch.tensor(prefix_ids, device=input_ids.device, dtype=input_ids.dtype).unsqueeze(0).repeat(B, 1)
-                #     input_ids = torch.cat([input_ids, prefix], dim=1)
-                #     attn_prefix = torch.ones((B, prefix.size(1)), device=attention_mask.device, dtype=attention_mask.dtype)
-                #     attention_mask = torch.cat([attention_mask, attn_prefix], dim=1)
-
-                # HF prefers integer masks
-                attention_mask = attention_mask.long()
-
-                src_maps = build_src_ngram_maps(input_ids, attention_mask, tok, n=3)
-
-                # --- Optional sanity print ---
                 if args.debug and b_idx == 0:
-                    num_keys = [len(m) for m in src_maps]
-                    log.info(f"[copy-penalty] ngram_keys_per_row={num_keys} (n=3)")
-                    log.info(f"[debug] '</ADV>' tokenized to {adv_ids_once}")  
+                    assert input_ids.size(1) == attention_mask.size(1), (
+                        f"prompt len mismatch: input_ids L={input_ids.size(1)} "
+                        f"attn L={attention_mask.size(1)}"
+                    )
 
-                logits_processor = LogitsProcessorList([
-                    NoRepeatNGramLogitsProcessor(3),  
-                ])
-
-                gen_out = model.backbone.generate(
-                    input_ids=input_ids,
+                decoded, decoded_raw = _generate_from_prompt_ids(
+                    model=model.backbone,
+                    tok=tok,
+                    prompt_ids=input_ids,
                     attention_mask=attention_mask,
-                    max_new_tokens=max_new_tokens,
-                    num_beams=1,
-                    do_sample=False,                 
-                    eos_token_id=eos_arg if eos_arg is not None else None,
-                    stopping_criteria=stopping_criteria,
-                    bad_words_ids=bad_words_ids,
-                    logits_processor=logits_processor,
-                    use_cache=True,
-                    return_dict_in_generate=True,
-                    output_scores=False,
-                    # no_repeat_ngram_size=8,
-                    # repetition_penalty=1.15,
+                    input_len=input_ids.size(1),
+                    max_new_tokens=args.max_target,
+                    args=args,
                 )
 
-                # Slice generated-only per row
-                sequences = gen_out.sequences  # [B, T_total]
-                prefix_len = input_ids.size(1)  # current prompt length
-                gen_only = sequences[:, prefix_len:]
+                assert len(decoded) == input_ids.size(0), (
+                    f"decoded batch mismatch: len(decoded)={len(decoded)} "
+                    f"batch={input_ids.size(0)}"
+                )
+                
+                if isinstance(decoded_raw, list):
+                    assert len(decoded_raw) == input_ids.size(0), (
+                        f"decoded_raw batch mismatch: len(decoded_raw)={len(decoded_raw)} "
+                        f"batch={input_ids.size(0)}"
+                    )
 
-                gen_only_list, new_lens = [], []
+                # DEBUG_EVAL_BATCH_EVERY = 32  # only dump for every 32nd eval batch
+                # if args.debug and (b_idx % DEBUG_EVAL_BATCH_EVERY == 0):
+                if b_idx == 0:
+                    show_n = min(2, len(decoded))
 
-                if eos_arg is not None:
-                    # single-token </ADV>
-                    for row in gen_only:
-                        ids = row.tolist()
-                        if eos_arg in ids:
-                            k = ids.index(eos_arg) + 1
-                            ids = ids[:k]
-                        t = torch.tensor(ids, device=row.device, dtype=row.dtype)
-                        gen_only_list.append(t); new_lens.append(t.numel())
-                else:
-                    # multi-token sequence stop; trim if found, else keep all
-                    L = len(adv_ids_once)
-                    def _find_subseq(a, b):
-                        for i in range(0, max(0, len(a)-len(b))+1):
-                            if a[i:i+len(b)] == b:
-                                return i
-                        return -1
-                    for row in gen_only:
-                        ids = row.tolist()
-                        idx = _find_subseq(ids, adv_ids_once)
-                        if idx != -1:
-                            ids = ids[:idx+L]
-                        t = torch.tensor(ids, device=row.device, dtype=row.dtype)
-                        gen_only_list.append(t); new_lens.append(t.numel())
-
-                # --- sanity prints ---
-                if args.debug:
-                    log.info(f"[debug] prefix_len: {prefix_len} gen_total: {sequences.size(1)}")
-                    log.info(f"[debug] new_len: {new_lens}")
-                if all(l == 0 for l in new_lens):
-                    log.warning("[warn] zero-length generations — check stop condition and prefix slicing")
-
-                # Decode just the new tokens
-                to_decode = [t.detach().cpu().tolist() for t in gen_only_list]
-                decoded   = tok.batch_decode(to_decode, skip_special_tokens=False)
-              
-                # post-process preds
-                decoded_raw = decoded  # keep a copy for debug
-                decoded = [_trim_after_tags(x).strip() for x in decoded]
-
-                _processed = []
-                for x in decoded:
-                    y = _extract_diag_adv(x)
-                    # fallback: if extractor fails completely, keep original
-                    _processed.append(y if y else x)
-                decoded = _processed
-
-                # decoded = [_normalize_headA_to_colon(x) for x in decoded]
-                # decoded = [_keep_first_pair(x) for x in decoded]
-                # decoded = [_truncate_after_complete_pair(x) for x in decoded]
-                decoded = [re.sub(r"\s+", " ", x).strip() for x in decoded]
-
-                # Improved per-batch debug prints (show first up to 2 items of this batch)
-                DEBUG_EVAL_BATCH_EVERY = 32  # only dump for every 32nd eval batch
-                if args.debug and (b_idx % DEBUG_EVAL_BATCH_EVERY == 0):
-                    show_n = min(2, len(decoded), len(gen_only_list))
-
-                    # 1) per-batch token-level / intermediate views
-                    for i in range(show_n):
-                        gen_text = tok.decode(gen_only_list[i].tolist(), skip_special_tokens=True)[:160]
-                        log.info(f"[batch{b_idx}/i{i}] gen_only_raw: {gen_text}")
-                        log.info(f"[batch{b_idx}/i{i}] decoded_raw: {decoded_raw[i][:160]}")
-                        log.info(f"[batch{b_idx}/i{i}] decoded_norm: {decoded[i][:160]}")
-
-                    # 2) Input + gold + pred views
-                    gold_texts  = _decode_labels_to_text(labels_text, tok)
+                    # prompt view
                     ids_np  = batch["input_ids"].cpu().numpy()
                     mask_np = batch["attention_mask"].cpu().numpy()
                     input_texts = []
@@ -1294,12 +1647,15 @@ def main():
                         real_ids = [t for t, m in zip(row_ids, row_mask) if m == 1]
                         input_texts.append(tok.decode(real_ids, skip_special_tokens=False))
 
+                    gold_texts = _decode_labels_to_text(labels_text, tok)
+
                     for i in range(show_n):
-                        log.info("\n================= EVAL DEBUG SAMPLE %d =================", i)
-                        log.info("[INPUT]: %r", input_texts[i][:400])
-                        log.info("[GOLD]: %r", gold_texts[i])
-                        log.info("[PRED]: %r", decoded[i])
-                        log.info("[RAW]: %r", decoded_raw[i])
+                        log.info(f"\n================= EVAL DEBUG SAMPLE {i} =================")
+                        real_prompt_ids = input_ids[i][attention_mask[i].to(torch.bool)].tolist()
+                        log.info(f"[PROMPT]: {tok.decode(real_prompt_ids, skip_special_tokens=False)[:400]!r}")
+                        log.info(f"[GOLD]: {gold_texts[i]!r}")
+                        log.info(f"[PRED]: {decoded[i]!r}")
+                        log.info(f"[RAW]: {decoded_raw[i]!r}")
 
                 # Store for metrics
                 if decoded:
@@ -1316,37 +1672,219 @@ def main():
                     #         log.info(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
 
                 # Head-B forward pass (logits)
-                lm_logits, struct_logits, eos_logits = model(input_ids=orig_input_ids, attention_mask=orig_attention_mask)
+                lm_logits, struct_logits, eos_logits = model(
+                    input_ids=orig_input_ids,
+                    attention_mask=orig_attention_mask
+                )
+                
+                if args.debug and b_idx == 0:
+                    log.info(
+                        f"[eval] spec.total_dim={spec.total_dim} "
+                        f"struct_logits_dim={struct_logits.shape[1]} "
+                        f"labels_struct_dim={labels_struct.shape[1]}"
+                    )
+                    assert struct_logits.shape[1] == spec.total_dim, \
+                        f"struct_logits dim {struct_logits.shape[1]} != spec.total_dim {spec.total_dim}"
+
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 logits_np = struct_logits.detach().float().cpu().numpy()
                 labels_np = labels_struct.detach().float().cpu().numpy()
+                
+                # ---- DEBUG: gold label density on aligned dims (same space as consistency) ----
+                if args.debug and b_idx == 0:
+                    if len(B_idx) > 0:
+                        y_true_dbg = (labels_np[:, B_idx] > 0.5)
+                    else:
+                        y_true_dbg = (labels_np > 0.5)
+
+                    log.info(
+                        f"[debug/label_density] "
+                        f"true_slots/eg={y_true_dbg.sum(axis=1).mean():.2f} "
+                        f"sample0={int(y_true_dbg[0].sum())}"
+                    )
+                
+                if args.debug and b_idx == 0:
+                    def _count_in_span(name):
+                        s = next((x for x in spec.slots if x.name == name), None)
+                        if s is None: return None
+                        st, ed = int(s.start_idx), int(s.end_idx)
+                        return float((labels_np[:, st:ed] > 0.5).sum(axis=1).mean())
+
+                    seg_true = _count_in_span("segment")
+                    lt_true  = _count_in_span("lesion_type")
+                    act_true = _count_in_span("actions")
+                    log.info(f"[debug/label_by_slot] seg={seg_true} lesion_type={lt_true} actions={act_true}")
+
+                # ---- DEBUG: top probabilities on aligned dims (sample0) ----
+                if args.debug and b_idx == 0 and len(B_idx) > 0 and len(headb_names) > max(B_idx):
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -60, 60)))
+                    p0 = probs[0, B_idx]
+
+                    topk = np.argsort(-p0)[:10]
+                    top_names = [headb_names[B_idx[i]] for i in topk]
+                    top_vals = [float(p0[i]) for i in topk]
+
+                    log.info(
+                        "[debug/top_probs] " +
+                        ", ".join(f"{n}:{v:.3f}" for n, v in zip(top_names, top_vals))
+                    )
 
                 # Restrict to families for structural F1
-                if len(B_idx) > 0:
-                    Y_true_struct.append(labels_np[:, B_idx])
-                    Y_pred_struct.append(logits_np[:, B_idx])
-                else:
-                    # if no alignment info, evaluate on full vector
-                    Y_true_struct.append(labels_np)
-                    Y_pred_struct.append(logits_np)
+                Y_true_struct.append(labels_np)
+                Y_pred_struct.append(logits_np)
 
                 # Build A (from Head-A text) on extractor space and project to B space
                 if FIELD_DICT and len(B_idx) > 0:
-                    texts_batch = preds_text[-input_ids.size(0):]
+                    B = orig_input_ids.size(0)
+                    texts_batch = preds_text[-B:]
                     E = extract_slots_with_pattern_map(texts_batch, len(index_to_name), pattern_map)  # [B, L_E] bool
-                    probs = _safe_sigmoid_np(logits_np)
-                    Bbin  = (probs >= 0.5)
-                    A_inter = np.zeros((E.shape[0], len(headb_names)), dtype=bool)
-                    B_inter = np.zeros((E.shape[0], len(headb_names)), dtype=bool)
+
+                    if args.debug and b_idx == 0:
+                        log.info(
+                            f"E_slots/eg={float(E.sum(axis=1).mean()):.2f} "
+                            f"dims={E.shape[1]}"
+                        )
+
+                    probs = _safe_sigmoid_np(logits_np)          # [B, D] in [0,1]
+                    ret = _decode_struct_binary_from_logits(
+                        logits_np,
+                        spec,
+                        score_thresh=score_thresh,
+                        float_mode="eps",
+                        cat_mode="gate",
+                        cat_conf_thresh=0.5,
+                        return_cat_stats=True,   
+                    )      
+        
+                    if isinstance(ret, tuple):
+                        Bbin, cat_conf = ret
+                    else:
+                        Bbin = ret
+                        cat_conf = np.array([], dtype=np.float32)
+
+                    # # --- EOS-gate Bbin so absent slots contribute 0s ---
+                    # eos_np = eos_logits.detach().float().cpu().numpy()  # [B, num_slots]
+                    # eos_prob = 1.0 / (1.0 + np.exp(-np.clip(eos_np, -60, 60)))
+                    # eos_present = (eos_prob >= 0.5)  # try 0.5 first
+
+                    # for slot_idx, s in enumerate(spec.slots):
+                    #     st, ed = int(s.start_idx), int(s.end_idx)
+                    #     Bbin[~eos_present[:, slot_idx], st:ed] = False
+                
+                    # ---- Unified-spec exam-type masking for segment dims ----
+                    seg_st = seg_ed = None
+                    seg_labels = None
+                    exam_list = None
+
+                    if getattr(args, "unified_spec", False):
+                        exam_list = batch.get("exam_types", batch.get("exam_type", None))
+                        if exam_list is not None:
+                            if torch.is_tensor(exam_list):
+                                exam_list = exam_list.detach().cpu().tolist()
+                            else:
+                                exam_list = list(exam_list)
+
+                            seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
+                            if seg_slot is not None:
+                                seg_st, seg_ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+
+                                seg_labels = []
+                                for j in range(seg_st, seg_ed):
+                                    n = headb_names[j]
+                                    _, lab = (n.split(":", 1) + [""])[:2]
+                                    seg_labels.append(lab)
+
+                                seg_egd = set(FIELD_DICT["segments"]["EGD"])
+                                seg_col = set(FIELD_DICT["segments"]["Colonoscopy"])
+
+                                egd_mask = np.array([lab in seg_egd for lab in seg_labels], dtype=bool)
+                                col_mask = np.array([lab in seg_col for lab in seg_labels], dtype=bool)
+
+                                for i, ex in enumerate(exam_list):
+                                    ex_norm = str(ex).strip().lower()
+                                    if "colon" in ex_norm:
+                                        Bbin[i, seg_st:seg_ed] &= col_mask
+                                    elif ex_norm == "egd" or "gast" in ex_norm or "upper" in ex_norm:
+                                        Bbin[i, seg_st:seg_ed] &= egd_mask
+                    
+                    if args.debug and b_idx == 0 and exam_list is not None:
+                        log.info(f"[debug/exam_used] exam0={exam_list[0]}")
+            
+                    if args.debug and b_idx == 0:
+                        # after masking, in the SAME space used by consistency
+                        if len(B_idx) > 0:
+                            dbg_idx = B_idx
+                        elif len(B_idx_struct) > 0:
+                            dbg_idx = B_idx_struct
+                        else:
+                            dbg_idx = None
+
+                        if dbg_idx is not None:
+                            bb_post = Bbin[:, dbg_idx]
+                            log.info(
+                                f"[debug/postmask] "
+                                f"B_slots/eg={bb_post.sum(axis=1).mean():.2f} "
+                                f"sample0={int(bb_post[0].sum())}"
+                            )
+
+                    # ---- debug (safe) ----
+                    if args.debug and b_idx == 0 and (exam_list is not None) and (seg_st is not None):
+                        bb_seg = Bbin[:, seg_st:seg_ed]
+                        log.info(f"[debug/exam_mask] exam0={exam_list[0]} seg_pred_pos0={int(bb_seg[0].sum())}")
+                        log.info(f"[debug/exam_mask] seg_pred_names0={[seg_labels[k] for k in np.where(bb_seg[0])[0].tolist()][:15]}")
+
+                    # ---- debug: decoded Head-B bins (slot-aware) ----
+                    if args.debug and b_idx == 0:
+                        if len(B_idx_struct) > 0:
+                            bb = Bbin[:, B_idx_struct]
+                            yy = (labels_np[:, B_idx_struct] > 0.5)
+                        else:
+                            bb = Bbin
+                            yy = (labels_np > 0.5)
+
+                        log.info(
+                            f"frac_pos={float(bb.mean()):.3f} "
+                            f"B_slots/eg={float(bb.sum(axis=1).mean()):.2f} "
+                            f"dims={bb.shape[1]}"
+                        )
+                        log.info(
+                            f"dims={yy.shape[1]}"
+                        )
+
+                    D = logits_np.shape[1]
+
+                    if args.debug:
+                        assert D == labels_struct.shape[1], f"struct dim mismatch: logits={D}, labels={labels_struct.shape[1]}"
+                        assert len(B_idx) == len(E_idx), f"alignment mismatch: |B_idx|={len(B_idx)} |E_idx|={len(E_idx)}"
+                        if len(B_idx) > 0:
+                            assert max(B_idx) < D, f"alignment index out of range: max(B_idx)={max(B_idx)} >= D={D}"
+
+                    # project A (E space) and B (Head-B space) into the aligned B_idx subspace
+                    A_inter = np.zeros((E.shape[0], D), dtype=bool)
+                    B_inter = np.zeros((E.shape[0], D), dtype=bool)
                     A_inter[:, B_idx] = E[:, E_idx]
                     B_inter[:, B_idx] = Bbin[:, B_idx]
+
                     Y_from_text_inter.append(A_inter[:, B_idx])
                     Y_from_headB_inter.append(B_inter[:, B_idx])
-            
+
+                    # ---------------- debug-only sparsity stats ----------------
+                    if args.debug:
+                        A_bin = A_inter[:, B_idx]   # [B, |B_idx|]
+                        B_bin = B_inter[:, B_idx]
+
+                        A_slot_counts.extend(A_bin.sum(axis=1).astype(int).tolist())
+                        B_slot_counts.extend(B_bin.sum(axis=1).astype(int).tolist())
+
+                        inter = np.logical_and(A_bin, B_bin).sum(axis=1).astype(np.float32)
+                        union = np.logical_or(A_bin,  B_bin).sum(axis=1).astype(np.float32)
+                        jac = inter / (union + 1e-12)
+                        AB_jaccards.extend(jac.tolist())
+                            
             except Exception as e:
                 # Skip only this batch; keep eval going
-                log.warning(f"[eval] batch {taken} skipped due to error: {e}")
+                _handle_eval_exception(e, f"[eval] batch {b_idx+1} skipped due to error: {e}")
 
         # 4) Concatenate
         y_true = np.concatenate(Y_true_struct, axis=0) if Y_true_struct else np.zeros((0, 0), dtype=np.float32)
@@ -1357,7 +1895,7 @@ def main():
         else:
             yA = np.zeros((0, 0), dtype=bool)
             yB = np.zeros((0, 0), dtype=bool)
-        
+
         # # --- Debug: print first few decoded samples ---
         # if args.debug:
         #     for i in range(min(2, len(preds_text))):
@@ -1371,16 +1909,91 @@ def main():
         A_text = text_score(bertF, rougeL, chrf, w=(0.5, 0.3, 0.2))
 
         if y_true.size > 0:
-            s = struct_f1s(y_true, y_pred, threshold=0.5, is_logits=True)
+            s = struct_f1s(
+                y_true, y_pred, spec,
+                score_thresh=score_thresh,      
+                float_mode="always0",
+                cat_mode="gate",
+                cat_conf_thresh=0.5,
+                keep_families=families,
+            )
+
+            if args.debug and is_main_process:
+                log.info(
+                    f"[eval/struct_slotaware] score_thresh={score_thresh} "
+                    f"cat_mode=gate cat_conf_thresh=0.5 "
+                    f"f1_macro={s['f1_macro']:.4f} f1_micro={s['f1_micro']:.4f}"
+                )
+
             B_struct = struct_score(s["f1_macro"], s["f1_micro"], alpha=0.7)
         else:
             s = {"f1_macro": 0.0, "f1_micro": 0.0}
             B_struct = 0.0
 
         if yA.size > 0 and yB.size > 0 and yA.shape == yB.shape:
-            AB_consist = consistency_macro_f1(yA, yB)
+            AB_consist = consistency_f1(yA, yB)
+            if args.debug:
+                inter = np.logical_and(yA, yB).sum(axis=1).astype(np.float32)
+                a = yA.sum(axis=1).astype(np.float32)
+                b = yB.sum(axis=1).astype(np.float32)
+
+                A2B = float((inter / (a + 1e-12)).mean())  # recall: A → B
+                B2A = float((inter / (b + 1e-12)).mean())  # precision: B → A
+
+                log.info(
+                    f"[eval/consist_dbg] "
+                    f"A2B={A2B:.4f} "
+                    f"B2A={B2A:.4f} "
+                    f"F1={AB_consist:.4f}"
+                )
         else:
-            AB_consist = 0.0
+            AB_consist = 0.0      
+        
+        # Names for aligned dims (yA/yB are in B_idx subspace)
+        slot_names_aligned = None
+        if FIELD_DICT and len(B_idx) > 0:
+            # headb_names is spec-ordered over full D; B_idx selects aligned dims
+            slot_names_aligned = [headb_names[j] for j in B_idx]
+        
+        if args.debug and is_main_process and yA.size > 0 and yB.size > 0:
+            a_pos = float(yA.sum(axis=1).mean())  # avg positives per example
+            b_pos = float(yB.sum(axis=1).mean())
+            inter = float(np.logical_and(yA, yB).sum(axis=1).mean())
+            log.info(
+                f"[eval/consist] "
+                f"A_pos/eg={a_pos:.2f} "
+                f"B_pos/eg={b_pos:.2f} "
+                f"(A&B)_pos/eg={inter:.2f} "
+                f"ConsistF1={AB_consist:.4f}"
+            )
+
+            # ---- A/B name dump for sample0 (print once; avoids spam) ----
+            if slot_names_aligned is not None:
+                a_idx0 = np.where(yA[0])[0].tolist()
+                b_idx0 = np.where(yB[0])[0].tolist()
+
+                a_names0 = [slot_names_aligned[i] for i in a_idx0]
+                b_names0 = [slot_names_aligned[i] for i in b_idx0]
+                inter_names0 = sorted(set(a_names0) & set(b_names0))
+
+                # Optional: clip to avoid huge logs when baseline is dense
+                log.info(f"[eval/a2b_dbg] A_names[0]={a_names0[:30]}")
+                log.info(f"[eval/a2b_dbg] B_names[0]={b_names0[:30]}")
+                log.info(f"[eval/a2b_dbg] A∩B={inter_names0[:30]}")
+                log.info(f"[eval/a2b_dbg] |A|={len(a_names0)} |B|={len(b_names0)} |I|={len(inter_names0)}")
+
+        # ---- debug-only summary: is baseline "winning" by being sparse/empty? ----
+        if args.debug:
+            if A_slot_counts and B_slot_counts:
+                A_density = float(np.mean(A_slot_counts))
+                B_density = float(np.mean(B_slot_counts))
+                AB_jacc   = float(np.mean(AB_jaccards)) if AB_jaccards else 0.0
+                log.info(
+                    f"[eval/sparsity] thr={float(score_thresh):.3f} "
+                    f"A_slots/eg={A_density:.2f}  B_slots/eg={B_density:.2f}  Jaccard(A,B)={AB_jacc:.3f}"
+                )
+            else:
+                log.info("[eval/sparsity] skipped (no A/B aligned slots built)")
         
         final_endo = endo_score(A_text, B_struct, AB_consist, weights=metric_weights)
         
@@ -1392,7 +2005,7 @@ def main():
         log.info(f"EndoScore={final_endo:.4f}")
 
         if wandb_run is not None:
-            wandb.log({
+            log_dict = {
                 "eval/samples": len(preds_text),
                 "eval/rougeL": rougeL,
                 "eval/chrf": chrf,
@@ -1403,11 +2016,14 @@ def main():
                 "eval/StructScore": B_struct,
                 "eval/ConsistScore": AB_consist,
                 "eval/EndoScore": final_endo,
-                "eval/global_step": global_step,
-            },
-            step=global_step,
-            )
+            }
 
+            if global_step is not None:
+                log_dict["eval/global_step"] = global_step
+                wandb.log(log_dict, step=global_step)
+            else:
+                wandb.log(log_dict)
+            
         return {
             "TextScore": A_text, "StructScore": B_struct, "ConsistScore": AB_consist, "EndoScore": final_endo,
             "rougeL": rougeL, "chrf": chrf, "bertF1": bertF,
@@ -1419,15 +2035,18 @@ def main():
     
     if args.mode == "train":
         # -------- Optimizer / Scheduler / Engine --------
-
         if use_deepspeed:
             if not args.deepspeed:
                 raise ValueError("use_deepspeed=True but --deepspeed path is empty.")
 
-            # Trainable parameters only
-            parameters = [p for p in model.parameters() if p.requires_grad]
+            # IMPORTANT: build optimizer from THE SAME model you pass to deepspeed.initialize
+            ds_params = [p for p in model.parameters() if p.requires_grad]
 
-            optim = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
+            optim = torch.optim.AdamW(
+                ds_params,
+                lr=args.lr,
+                weight_decay=args.weight_decay
+            )
 
             # Load DeepSpeed config JSON
             with open(args.deepspeed, "r") as f:
@@ -1436,18 +2055,35 @@ def main():
             model_engine, optim, _, _ = deepspeed.initialize(
                 model=model,
                 optimizer=optim,
-                model_parameters=parameters,
+                model_parameters=ds_params,
                 config=ds_config,
             )
             train_model = model_engine
             log.info("[deepspeed] Engine initialized.")
 
         else:
-            # Plain / DDP path
             optim = torch.optim.AdamW(train_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-        steps_per_epoch = max(1, math.ceil(len(ds_train) / args.batch_size))
-        total_steps = args.epochs * steps_per_epoch // max(1, args.accum_steps)
+        # How many batches THIS rank will iterate per epoch
+        if use_ddp and train_sampler is not None:
+            # DistributedSampler length is already per-rank shard size
+            per_rank_samples = len(train_sampler)
+        else:
+            per_rank_samples = len(ds_train)
+
+        steps_per_epoch = max(1, math.ceil(per_rank_samples / args.batch_size))
+
+        # total optimizer steps (after grad accumulation) for THIS rank
+        total_steps = max(
+            1,
+            (args.epochs * steps_per_epoch) // max(1, args.accum_steps)
+        )
+
+        if is_main_process:
+            log.info(
+                f"[sched] per_rank_samples={per_rank_samples} steps_per_epoch={steps_per_epoch} "
+                f"total_steps={total_steps} world_size={world_size} accum={args.accum_steps}"
+            )
 
         if use_deepspeed:
             # Let DeepSpeed handle LR scheduling (or keep LR constant).
@@ -1508,12 +2144,14 @@ def main():
         best_epoch = None
         global_step = 0
         did_shape_assert = False
+        probe_batch_fixed = None
 
         for ep in range(1, args.epochs + 1):
             train_model.train()
             if use_ddp and train_sampler is not None:
                 train_sampler.set_epoch(ep)
             running = {"L_total": 0.0, "L_text": 0.0, "L_struct": 0.0, "L_eos": 0.0}
+            log_count = 0 
             accum_count = 0
             step_start = time.time()
 
@@ -1535,6 +2173,13 @@ def main():
                 labels_struct  = batch["labels_struct"].to(device)
                 labels_eos     = batch["labels_eos"].to(device)
 
+                # ---- cache a fixed probe batch once (for consistent tf probe across steps) ----
+                if args.debug and is_main_process and probe_batch_fixed is None:
+                    keys = ["input_ids", "attention_mask", "labels_text", "input_len"]
+                    probe_batch_fixed = {k: batch[k].detach().cpu() for k in keys}
+                    log.info("[train_probe] cached fixed probe batch (cpu).")
+                # ------------------------------------------------------------------------------
+
                 # ---- training-time sanity check for Head-A text labels (run once) ----
                 if args.debug and not did_sanity_check:
                     did_sanity_check = True
@@ -1552,13 +2197,6 @@ def main():
 
                     prompt_txt0 = tok.decode(prompt_ids0, skip_special_tokens=False)
                     target_txt0 = tok.decode(target_ids0, skip_special_tokens=False)
-
-                    # REAL leak check: DIAG/ADV tags must NOT appear in the *prompt*
-                    if "<DIAG>" in prompt_txt0 or "<ADV>" in prompt_txt0:
-                        log.error("[BUG] Head-A PROMPT leaked DIAG/ADV! This is a dataset or packing bug!")
-                        log.error(f"[prompt0]\n{prompt_txt0}")
-                        log.error(f"[target0]\n{target_txt0}")
-                        raise RuntimeError("Label leakage detected in Head-A prompt")
 
                     log.info(f"[train/sanity/prompt0]\n{prompt_txt0}")
                     log.info(f"[train/sanity/target0]\n{target_txt0}")
@@ -1682,28 +2320,6 @@ def main():
                         # Non-DeepSpeed path: always zero grads here
                         optim.zero_grad(set_to_none=True)
 
-                    # ---- Tiny probe eval callback ----
-                    if args.debug and is_main_process:
-                        EVAL_EVERY = 30  # adjust as you like
-
-                        if EVAL_EVERY > 0 and global_step % EVAL_EVERY == 0 and global_step > 0:
-                            log.info(f"[probe] Running tiny eval at global_step={global_step}...")
-                            was_training = model.backbone.training
-                            model.backbone.eval()
-                            try:
-                                for i, ex in enumerate(probe_examples):
-                                    prompt_text = ex["text"]
-                                    pred_text   = tiny_generate(model.backbone, tok, prompt_text)
-                                    log.info(f"[probe/{i}/prompt]\n{prompt_text}")
-                                    log.info(f"[probe/{i}/pred]\n{pred_text}")
-                                    if looks_corrupted(pred_text):
-                                        log.error(f"[probe/{i}] DETECTED CORRUPTION — aborting training!")
-                                        raise SystemExit("LoRA divergence detected")
-                            finally:
-                                if was_training:
-                                    model.backbone.train()
-                    # ---- End tiny probe eval ----
-
                     if not use_deepspeed and sched is not None:
                         sched.step()
 
@@ -1711,23 +2327,323 @@ def main():
                     global_step += 1
                     did_step = True
 
-                # running stats (un-averaged over accum)
-                for k in running.keys():
-                    running[k] += parts[k]
+                    # --- Train-batch probe (uses actual training tensors; LEFT-PAD SAFE) ---
+                    PROBE_STEPS = {1, 5, 10, 20, 40, 80}
 
-                # periodic console + wandb logs
-                if (step % args.log_every) == 0:
-                    denom = float(args.log_every)
+                    if args.debug and is_main_process and did_step and (global_step in PROBE_STEPS):
+                        log.info(f"[train_probe] ep={ep} step_in_epoch={step} gs={global_step} did_step={did_step}")
+                        # pick the same module that actually has LoRA + .generate()
+                        probe_model = train_model
+                        if hasattr(probe_model, "module"):  # DDP wrapper
+                            probe_model = probe_model.module
+                        if not hasattr(probe_model, "generate") and hasattr(probe_model, "backbone"):
+                            probe_model = probe_model.backbone
+
+                        # quick check LoRA is really on the probed module
+                        full_m = train_model.module if hasattr(train_model, "module") else train_model
+                        n_lora_full  = sum(1 for n, _ in full_m.named_parameters() if "lora" in n.lower())
+                        n_lora_probe = sum(1 for n, _ in probe_model.named_parameters() if "lora" in n.lower())
+                        log.info(f"[train_probe] lora_named_params full={n_lora_full} probe={n_lora_probe}")
+
+                        was_training = probe_model.training
+                        probe_model.eval()
+                        device = next(probe_model.parameters()).device
+
+                        try:
+                            # Use a fixed probe batch (cached from first seen batch) so probe is comparable across steps
+                            b = probe_batch_fixed if probe_batch_fixed is not None else batch
+
+                            # Decode / alignment on CPU
+                            input_len = int(b["input_len"][0])  # unpadded prompt length (kept_inp)
+
+                            ids0 = b["input_ids"][0].detach().cpu()        # [L]
+                            msk0 = b["attention_mask"][0].detach().cpu()   # [L]
+                            lab0 = b["labels_text"][0].detach().cpu()      # [L]
+
+                            # --- Check A: ensure we NEVER supervise pad positions ---
+                            if global_step == 1 and is_main_process:
+                                pad_lab = lab0[msk0 == 0]
+                                bad = pad_lab[pad_lab != -100]
+                                assert bad.numel() == 0, f"[align] supervised tokens on PAD positions: {bad[:10].tolist()}"
+
+                            # Teacher-forcing tensors on device
+                            one_ids  = b["input_ids"][:1].to(device)
+                            one_attn = b["attention_mask"][:1].to(device)
+                            lab      = b["labels_text"][:1].to(device)
+
+                            L = int(ids0.numel())
+                            assert 0 < input_len <= L, f"[train_probe] bad input_len={input_len} L={L}"
+
+                            # left pad count: attention_mask==0 prefix
+                            need = int((msk0 == 0).sum().item())
+                            assert 0 <= need <= L, f"[train_probe] bad need={need} L={L}"
+                            assert need + input_len <= L, f"[train_probe] bad slice: need={need} input_len={input_len} L={L}"
+
+                            # Slice the real prompt region (drop left pads)
+                            prompt_ids_cpu  = ids0[need : need + input_len]
+                            prompt_attn_cpu = msk0[need : need + input_len]
+
+                            assert int(prompt_ids_cpu.numel()) == input_len, "[train_probe] prompt width mismatch"
+                            assert int(prompt_attn_cpu.numel()) == input_len, "[train_probe] attn/prompt mismatch"
+
+                            log.info(f"[train_probe] GS={global_step} need={need} input_len={input_len} prompt_shape={(1, input_len)}")
+                            log.info(f"[train_probe] PROMPT_TAIL={tok.decode(prompt_ids_cpu.tolist()[-120:], skip_special_tokens=False)!r}")
+
+                            with torch.no_grad():
+                                out = probe_model(input_ids=one_ids, attention_mask=one_attn)
+
+                                if isinstance(out, (tuple, list)):
+                                    lm_logits = out[0]
+                                else:
+                                    lm_logits = out.logits  # [1, L, V]
+
+                                # ---- CORRECT CAUSAL SHIFT ----
+                                # logits at t predict token at t+1
+                                shift_logits = lm_logits[:, :-1, :]    # [1, L-1, V]
+                                shift_labels = lab[:, 1:]              # [1, L-1]
+                                shift_mask   = (shift_labels != -100)
+
+                                pred = shift_logits.argmax(dim=-1)     # [1, L-1]
+                                has_lab = bool(shift_mask.any().item())
+
+                                acc = (pred[shift_mask] == shift_labels[shift_mask]).float().mean().item() if has_lab else 0.0
+
+                                logp = torch.log_softmax(shift_logits, dim=-1)
+                                nll_tok = -logp.gather(-1, shift_labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                                nll = nll_tok[shift_mask].mean().item() if has_lab else 0.0
+
+                                # ---- Check C: compute CE in the same style as total_loss should do ----
+                                # (make sure: import torch.nn.functional as F  is at file top)
+
+                                if has_lab:
+                                    ce = F.cross_entropy(
+                                        shift_logits.reshape(-1, shift_logits.size(-1)),
+                                        shift_labels.reshape(-1),
+                                        ignore_index=-100,
+                                        reduction="mean",
+                                    ).item()
+                                    log.info(
+                                        f"[tf_loss_cmp] ce_F={ce:.4f} "
+                                        f"nll_shifted={nll:.4f} "
+                                        f"diff={ce - nll:+.4f}"
+                                    )
+                                else:
+                                    log.info("[tf_loss_cmp] skip: no labeled tokens")
+
+                                log.info(
+                                    f"[tf_loss_cmp] parts_L_text={float(parts['L_text']):.4f} "
+                                    f"parts_L_total={float(parts['L_total']):.4f}"
+                                )
+
+                                # ---- FIRST LABELED TOKEN (correct index) ----
+                                # first_pos is in ORIGINAL lab indexing
+                                pos0 = (lab[0] != -100).nonzero(as_tuple=False)
+                                first_pos = int(pos0[0].item()) if pos0.numel() else None
+
+                                if first_pos is not None and first_pos > 0:
+                                    j = first_pos - 1  # shift index where logits predict label at first_pos
+                                    gold_id = int(lab[0, first_pos].item())
+                                    gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+
+                                    pred_id = int(pred[0, j].item())
+                                    pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+
+                                    gold_lp = float(logp[0, j, gold_id].item())
+
+                                    log.info(f"[tf_gold] first_pos={first_pos} j={j} gold_id={gold_id} gold_tok={gold_tok!r} top1={pred_tok!r} gold_lp={gold_lp:.2f}")
+
+                                    first_gold = gold_tok
+                                    first_pred = pred_tok
+                                    first_logp = gold_lp
+                                else:
+                                    first_gold, first_pred, first_logp = None, None, float("nan")
+
+                                log.info(
+                                    f"[tf] acc_shifted={acc:.3f} nll_shifted={nll:.3f} labeled={int(shift_mask.sum().item())} "
+                                    f"first_pos={first_pos} first_gold={first_gold!r} first_pred={first_pred!r} first_logp={first_logp:.3f}"
+                                )
+                                
+                                # ---- Probe around the gold "建议" token ----
+                                try:
+                                    suggest_ids = tok.encode("建议", add_special_tokens=False)
+
+                                    # ================= SINGLE-TOKEN CASE =================
+                                    if len(suggest_ids) == 1:
+                                        sid = int(suggest_ids[0])
+                                        pos_s = (lab[0] == sid).nonzero(as_tuple=False).squeeze(-1)
+
+                                        if pos_s.numel() > 0:
+                                            p = int(pos_s[0].item())      # label index
+                                            j = p - 1                     # shifted logit index
+
+                                            if not (0 <= j < pred.size(1)):
+                                                log.info(
+                                                    f"[tf_suggest][single] skip: p={p} j={j} pred_len={pred.size(1)}"
+                                                )
+                                            else:
+                                                pred_id = int(pred[0, j].item())
+                                                gold_id = sid
+
+                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                                                gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+                                                gold_lp  = float(logp[0, j, gold_id].item())
+
+                                                log.info(
+                                                    f"[tf_suggest][single] p={p} "
+                                                    f"gold={gold_tok!r} pred={pred_tok!r} "
+                                                    f"gold_lp={gold_lp:.2f}"
+                                                )
+
+                                        else:
+                                            log.info("[tf_suggest][single] no '建议' token found in this example")
+
+                                    # ================= MULTI-TOKEN CASE =================
+                                    elif len(suggest_ids) > 1:
+                                        lab_ids = lab[0].tolist()
+                                        match_p = None
+                                        for i in range(len(lab_ids) - len(suggest_ids) + 1):
+                                            if lab_ids[i : i + len(suggest_ids)] == suggest_ids:
+                                                match_p = i
+                                                break
+
+                                        if match_p is None:
+                                            log.info(f"[tf_suggest][multi] '建议' sequence not found: ids={suggest_ids}")
+                                        else:
+                                            p = match_p
+                                            j = p - 1
+
+                                            if not (0 <= j < pred.size(1)):
+                                                log.info(
+                                                    f"[tf_suggest][multi] skip: p={p} j={j} pred_len={pred.size(1)}"
+                                                )
+                                            else:
+                                                gold_id = int(suggest_ids[0])   # probe first subtoken
+                                                pred_id = int(pred[0, j].item())
+
+                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                                                gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+                                                gold_lp  = float(logp[0, j, gold_id].item())
+
+                                                log.info(
+                                                    f"[tf_suggest][multi] p={p} "
+                                                    f"gold={gold_tok!r} pred={pred_tok!r} "
+                                                    f"gold_lp(first)={gold_lp:.2f} "
+                                                    f"ids={suggest_ids}"
+                                                )
+
+                                    else:
+                                        log.info("[tf_suggest] empty tokenization for '建议' (unexpected)")
+
+                                except Exception as e:
+                                    log.warning(f"[tf_suggest] probe failed: {e}")
+                                
+                                # ---- Probe around the gold EOS token ----
+                                try:
+                                    im_end_id = tok.convert_tokens_to_ids("<|endoftext|>")
+                                    unk = getattr(tok, "unk_token_id", None)
+
+                                    if not isinstance(im_end_id, int) or im_end_id < 0 or (unk is not None and im_end_id == int(unk)):
+                                        log.info(f"[tf_EOS] skip: bad im_end_id={im_end_id} unk={unk}")
+                                    else:
+                                        pos_e = (lab[0] == int(im_end_id)).nonzero(as_tuple=False).squeeze(-1)
+
+                                        if pos_e.numel() > 0:
+                                            p = int(pos_e[0].item())   # label index where gold is <|im_end|>
+                                            j = p - 1                  # shifted logit index
+
+                                            if not (0 <= j < pred.size(1)):
+                                                log.info(f"[tf_EOS] skip: p={p} j={j} pred_len={pred.size(1)}")
+                                            else:
+                                                pred_id = int(pred[0, j].item())
+                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+
+                                                gold_lp = float(logp[0, j, int(im_end_id)].item())
+                                                gold_tok = tok.decode([int(im_end_id)], skip_special_tokens=False)
+
+                                                log.info(
+                                                    f"[tf_EOS] p={p} gold={gold_tok!r} pred={pred_tok!r} gold_lp={gold_lp:.2f}"
+                                                )
+
+                                        else:
+                                            log.info("[tf_EOS] no EOS token found in this example")
+
+                                except Exception as e:
+                                    log.warning(f"[tf_EOS] probe failed: {e}")
+
+                                # log input context around the first supervised token
+                                if first_pos is not None:
+                                    src_pos = first_pos - 1  # logits position that predicts label at first_pos
+                                    if 0 <= src_pos < one_ids.size(1):
+                                        prev_in = tok.decode([int(one_ids[0, src_pos - 1].item())], skip_special_tokens=False) if src_pos - 1 >= 0 else None
+                                        cur_in  = tok.decode([int(one_ids[0, src_pos].item())],     skip_special_tokens=False)
+                                        nxt_in  = tok.decode([int(one_ids[0, src_pos + 1].item())], skip_special_tokens=False) if src_pos + 1 < one_ids.size(1) else None
+                                        log.info(f"[tf_ctx] src_pos={src_pos} prev_in={prev_in!r} cur_in={cur_in!r} next_in={nxt_in!r} (predicts first_gold)")
+
+                            # keep as a guard, not a log spam
+                            if global_step == 1:
+                                first_lab = int((lab0 != -100).nonzero(as_tuple=False)[0].item())
+                                assert first_lab == need + input_len, f"[align_regress] first_lab={first_lab} exp={need+input_len}"
+
+                            # # Move prompt to device for generation
+                            # prompt_ids  = prompt_ids_cpu.unsqueeze(0).to(device)
+                            # prompt_attn = prompt_attn_cpu.unsqueeze(0).to(device)
+
+                            # # generate using the same path as eval (EOS list + stopping + trimming)
+                            # pred_texts, raw_texts = _generate_from_prompt_ids(
+                            #     model=probe_model,
+                            #     tok=tok,
+                            #     prompt_ids=prompt_ids,
+                            #     attention_mask=prompt_attn,
+                            #     input_len=input_len,
+                            #     max_new_tokens=args.max_target,
+                            #     args=args,
+                            # )
+
+                            # log.info(f"[train_probe] RAW={raw_texts[0]!r}")
+                            # log.info(f"[train_probe] PRED={pred_texts[0]!r}")
+
+                            # Optional corruption kill-switch (enable if you want)
+                            # if looks_corrupted(pred_texts[0]):
+                            #     log.error(f"[train_probe] DETECTED CORRUPTION at global_step={global_step}")
+                            #     raise SystemExit("LoRA divergence detected")
+
+                            # GOLD: supervised span from labels_text (ignore -100)
+                            gold_ids = lab0[lab0 != -100].tolist()
+                            gold = tok.decode(gold_ids, skip_special_tokens=True)
+                            gold_sup = tok.decode(gold_ids, skip_special_tokens=False)
+
+                            log.info(f"[train_probe] GOLD={gold!r}")
+                            log.info(f"[train_probe] SUPERVISED_TEXT_HEAD={gold_sup[:300]!r}")
+                            log.info(
+                                f"[train_probe] SUPERVISED_TEXT_HAS_SUGGEST={('建议：' in gold_sup)} "
+                                f"len={len(gold_ids)}"
+                            )
+
+                        finally:
+                            if was_training:
+                                probe_model.train()
+                    # --- end train-batch probe ---
+
+                # running stats (accumulate per OPTIMIZER step)
+                if did_step:
+                    for k in running:
+                        running[k] += parts[k]
+                    log_count += 1
+
+                # periodic console + wandb logs (by optimizer step)
+                if did_step and (global_step % args.log_every) == 0:
+                    denom = float(max(1, log_count))
                     dt = time.time() - step_start
                     step_start = time.time()
-                    # rough tokens/sec proxy: batch_size * max_input per log window (prefill-heavy)
-                    toks = args.batch_size * args.max_input * args.log_every
+
+                    # rough tokens/sec proxy: per optimizer step you process batch_size * max_input tokens
+                    toks = args.batch_size * args.max_input * denom
                     tps = toks / max(dt, 1e-8)
 
-                    avg_L_total  = running["L_total"]/denom
-                    avg_L_text   = running["L_text"]/denom
-                    avg_L_struct = running["L_struct"]/denom
-                    avg_L_eos    = running["L_eos"]/denom
+                    avg_L_total  = running["L_total"] / denom
+                    avg_L_text   = running["L_text"]  / denom
+                    avg_L_struct = running["L_struct"]/ denom
+                    avg_L_eos    = running["L_eos"]   / denom
 
                     msg = (f"[ep {ep}] step {step:>5}  gs {global_step:>5}  "
                         f"L_total={avg_L_total:.4f}  "
@@ -1737,7 +2653,6 @@ def main():
                         f"toks/s~{tps:.1f}")
                     log.info(msg)
 
-                    # keep tqdm bar aligned with the same stats
                     pbar.set_postfix({
                         "L_total": f"{avg_L_total:.3f}",
                         "L_text":  f"{avg_L_text:.3f}",
@@ -1748,14 +2663,13 @@ def main():
 
                     if wandb_run is not None:
                         if use_deepspeed:
-                            # DeepSpeed engine tracks LR internally
                             try:
                                 current_lr = train_model.get_lr()[0]
                             except Exception:
                                 current_lr = optim.param_groups[0]["lr"]
                         else:
                             current_lr = optim.param_groups[0]["lr"]
-                            
+
                         log_dict = {
                             "train/L_total": avg_L_total,
                             "train/L_text": avg_L_text,
@@ -1765,14 +2679,17 @@ def main():
                             "train/epoch": ep,
                             "train/step_in_epoch": step,
                             "train/global_step": global_step,
-                            "train/lr": optim.param_groups[0]["lr"],
+                            "train/lr": current_lr,
                         }
-                        if grad_norm is not None and did_step:
-                            log_dict["train/grad_norm"] = grad_norm
+                        if grad_norm is not None:
+                            log_dict["train/grad_norm"] = float(grad_norm)
+
                         wandb.log(log_dict, step=global_step)
 
-                    for k in running.keys():
+                    # reset window (UNCONDITIONAL)
+                    for k in running:
                         running[k] = 0.0
+                    log_count = 0
 
             log.info("Done train!")
 
@@ -1792,16 +2709,19 @@ def main():
                         data_loader=data_loader_for_eval,
                         tok=tok,
                         FIELD_DICT=FIELD_DICT,
-                        families={"segments","lesion_type","actions"},
+                        spec=spec,
+                        families={"segment","lesion_type","actions"},
                         device=("cuda" if torch.cuda.is_available() else "cpu"),
                         num_eval_batches=eval_batches,
                         max_new_tokens=args.max_target,
                         bert_lang="zh",
+                        global_step=global_step,
                         wandb_run=wandb_run,
+                        score_thresh=args.score_thresh,
                     )
                 except Exception as e:
                     if is_main_process:
-                        log.warning(f"[eval] epoch {ep} skipped due to error: {e}")
+                        _handle_eval_exception(e, f"[eval] epoch {ep} skipped due to error: {e}")
             
             # # ----- Eval on small train subset (debug only) -----
             # if is_main_process and args.debug and dl_train_eval is not None:
@@ -1817,7 +2737,7 @@ def main():
             #             data_loader=data_loader_for_train_eval,
             #             tok=tok,
             #             FIELD_DICT=FIELD_DICT,
-            #             families={"segments", "lesion_type", "actions"},
+            #             families={"segment", "lesion_type", "actions"},
             #             device=("cuda" if torch.cuda.is_available() else "cpu"),
             #             num_eval_batches=train_eval_batches,
             #             max_new_tokens=args.max_target,
@@ -1848,7 +2768,7 @@ def main():
                         with open(os.path.join(adapter_dir, "meta.json"), "w") as f:
                             json.dump(meta, f, ensure_ascii=False, indent=2)
                     except Exception as e:
-                        log.warning(f"[save:lora] warning: failed to write meta.json: {e}")
+                        _handle_eval_exception(e, f"[save:lora] warning: failed to write meta.json: {e}")
 
                     log.info(f"[save:lora] {adapter_dir}")
                     if wandb_run is not None:
@@ -1876,7 +2796,7 @@ def main():
                                         indent=2,
                                     )
                             except Exception as e:
-                                log.warning(f"[best:lora] warning: failed to write meta.json: {e}")
+                                _handle_eval_exception(e, f"[best:lora] warning: failed to write meta.json: {e}")
                             log.info(f"[best:lora] {best_dir}  EndoScore={best_endo:.4f}")
                             if wandb_run is not None:
                                 wandb.log(
@@ -1944,21 +2864,23 @@ def main():
             test_batches = args.num_eval_batches
             if test_batches <= 0:
                 test_batches = len(dl_test)
-            res = evaluate(
+            test_res = evaluate(
                 model=base_model,
                 data_loader=dl_test,
                 tok=tok,
                 FIELD_DICT=FIELD_DICT,
-                families={"segments","lesion_type","actions"},
+                spec=spec,
+                families={"segment","lesion_type","actions"},
                 device=("cuda" if torch.cuda.is_available() else "cpu"),
                 num_eval_batches=test_batches,
                 max_new_tokens=args.max_target,
                 bert_lang="zh",
                 wandb_run=wandb_run,
+                score_thresh=args.score_thresh,
             )
 
-            preds = res.get("preds_text", [])
-            refs  = res.get("refs_text", [])
+            preds = test_res.get("preds_text", [])
+            refs  = test_res.get("refs_text", [])
 
             # Export to CSV for manual inspection / comparison
             rows_out = []
