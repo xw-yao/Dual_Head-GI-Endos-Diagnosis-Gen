@@ -76,7 +76,7 @@ FIELD_DICT = {
 
     # ===== Slot typing (for Head-B) =====
     "slot_types": {
-        "segment": "categorical",
+        "segment": "multi_label",
         "orientation": "categorical",
         "lesion_type": "multi_label",
         "size_bucket": "categorical",
