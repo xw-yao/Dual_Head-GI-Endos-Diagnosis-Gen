@@ -8,6 +8,7 @@ from transformers import PreTrainedTokenizerBase
 from typing import Dict, Any, Optional, List
 from .schema import StructSpec
 from .field_dict import ALLOWED_EXAM_TYPES, classes_for_slot
+from utils.headB_name2idx import spec_dim_names
 
 PAD_IGNORE = -100  # for LM loss only
 
@@ -350,9 +351,8 @@ class EndoDataset(Dataset):
         
         spec_key  = "ALL" if self._unified else exam_norm
         spec      = self._spec_for_exam(spec_key)
-        exam_for_pack = "ALL" if self._unified else exam_norm
 
-        labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_for_pack)
+        labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_norm)
         labels_eos    = make_eos_targets(r["headB_labels"], spec)
 
         # keep per-example exam type ALWAYS (for masking)
@@ -443,65 +443,142 @@ def _flatten_labels(headB_labels: dict) -> dict:
 
 def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.Tensor:
     """
-    Map flat labels to a packed multi-slot vector per StructSpec.
-    If exam_type == 'ALL', use unioned classes for indexing.
+    Pack Head-B labels into `spec`'s packed layout.
+    IMPORTANT:
+      - `spec` may be union ("ALL") layout
+      - `exam_type` must be per-example ("EGD" or "Colonoscopy") so we can interpret integer ids safely
     """
-    flat = _flatten_labels(_ensure_dict(headB_labels))
-    vec = torch.zeros(spec.total_dim, dtype=torch.float32)
+    y = torch.zeros(spec.total_dim, dtype=torch.float32)
 
-    def _class_names(slot_name: str) -> List[str]:
-        if exam_type == "ALL":
-            return _union_classes(slot_name)
-        return classes_for_slot(slot_name, exam_type)
+    # If exam_type is unknown, we cannot safely interpret integer-encoded labels
+    if exam_type is None:
+        return y
 
-    def _to_index(value, slot_name: str):
-        if value is None:
-            return -1
-        if isinstance(value, (int, float)) and float(value).is_integer():
-            return int(value)
-        if isinstance(value, str):
-            names = _class_names(slot_name)
+    d = _ensure_dict(headB_labels)
+
+    # --- cache union-dim names -> index map on the spec object ---
+    if not hasattr(spec, "_name_to_idx"):
+        names = spec_dim_names(spec)  # must be EXACT length spec.total_dim in packed order
+        spec._name_to_idx = {n: i for i, n in enumerate(names)}
+    name_to_idx = spec._name_to_idx
+
+    def set_by_label(slot: str, lab: str):
+        lab = str(lab).strip()
+        if not lab:
+            return
+        key = f"{slot}:{lab}"
+        j = name_to_idx.get(key)
+        if j is not None:
+            y[j] = 1.0
+
+    def ids_to_labels(slot: str, ids):
+        """Map integer ids (scoped ordering) -> string labels using per-exam class list."""
+        cls = classes_for_slot(slot, exam_type)  # scoped class list
+        out = []
+        for z in ids:
             try:
-                return names.index(value)
-            except ValueError:
-                try:
-                    return names.index(value.strip())
-                except ValueError:
-                    return -1
-        return -1
+                zi = int(z)
+            except Exception:
+                continue
+            if 0 <= zi < len(cls):
+                out.append(cls[zi])
+        return out
 
-    for s in spec.slots:
-        v = flat.get(s.name, None)
+    # ---------------- segments ----------------
+    segs = d.get("segments", None)
+    if segs is None:
+        segs = d.get("segment", [])  # tolerate legacy key
 
-        if s.kind == "categorical":
-            idx = _to_index(v, s.name)
-            if 0 <= idx < s.num_classes:
-                vec[s.start_idx + idx] = 1.0
+    if isinstance(segs, str):
+        segs = [segs.strip()] if segs.strip() else []
 
-        elif s.kind == "multilabel":
-            items = v
-            if isinstance(items, str):
-                items = [t.strip() for t in items.replace("、", ",").split(",") if t.strip()]
-            if isinstance(items, (list, tuple)):
-                for it in items:
-                    vi = _to_index(it, s.name)
-                    if 0 <= vi < s.num_classes:
-                        vec[s.start_idx + vi] = 1.0
-
-        elif s.kind == "float_min0":
-            if v is not None:
-                try:
-                    vec[s.start_idx] = float(v)
-                except Exception:
-                    pass
-
+    if isinstance(segs, (list, tuple)):
+        if len(segs) and isinstance(segs[0], (int, float)):
+            for lab in ids_to_labels("segment", segs):
+                set_by_label("segment", lab)
         else:
-            # ordinals/ranges represented as categorical (0..C-1)
-            idx = _to_index(v, s.name)
-            if 0 <= idx < s.num_classes:
-                vec[s.start_idx + idx] = 1.0
+            for s in segs:
+                if s is None:
+                    continue
+                set_by_label("segment", s)
 
-    return vec
+    # ---------------- actions ----------------
+    acts = d.get("actions", []) or []
+    if isinstance(acts, str):
+        acts = [t.strip() for t in acts.replace("、", ",").split(",") if t.strip()]
+
+    if isinstance(acts, (list, tuple)):
+        if len(acts) and isinstance(acts[0], (int, float)):
+            for lab in ids_to_labels("actions", acts):
+                set_by_label("actions", lab)
+        else:
+            for a in acts:
+                if a is None:
+                    continue
+                set_by_label("actions", a)
+
+    # ---------------- lesions aggregation ----------------
+    lesions = d.get("lesions", []) or []
+    if isinstance(lesions, list):
+        for L in lesions:
+            if not isinstance(L, dict):
+                continue
+
+            # type -> lesion_type (multilabel)
+            t = L.get("type", []) or []
+            if isinstance(t, str):
+                t = [t.strip()] if t.strip() else []
+            if isinstance(t, (list, tuple)):
+                if len(t) and isinstance(t[0], (int, float)):
+                    for lab in ids_to_labels("lesion_type", t):
+                        set_by_label("lesion_type", lab)
+                else:
+                    for ti in t:
+                        if ti is None:
+                            continue
+                        set_by_label("lesion_type", ti)
+
+            # size_bucket (categorical)
+            sb = L.get("size_bucket", None)
+            if sb is not None:
+                if isinstance(sb, (int, float)):
+                    for lab in ids_to_labels("size_bucket", [sb]):
+                        set_by_label("size_bucket", lab)
+                else:
+                    set_by_label("size_bucket", sb)
+
+            # count (if you model it as categorical classes)
+            ct = L.get("count", None)
+            if ct is not None:
+                set_by_label("count", ct)
+
+    # ---------------- colonoscopy_quality / egd_specific ----------------
+    # If those fields exist as top-level categorical slots in spec, pack them by label too:
+    cq = d.get("colonoscopy_quality", None)
+    if isinstance(cq, dict):
+        for k, v in cq.items():
+            # only set if this slot exists in the union dim-name map
+            # (prevents accidental packing of unknown keys)
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                for lab in ids_to_labels(k, [v]):
+                    set_by_label(k, lab)
+            else:
+                set_by_label(k, v)
+
+    egd = d.get("egd_specific", None)
+    if isinstance(egd, dict):
+        for k, v in egd.items():
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                for lab in ids_to_labels(k, [v]):
+                    set_by_label(k, lab)
+            else:
+                set_by_label(k, v)
+
+    return y
 
 def make_eos_targets(headB_labels, spec: StructSpec) -> torch.Tensor:
     flat = _flatten_labels(_ensure_dict(headB_labels))

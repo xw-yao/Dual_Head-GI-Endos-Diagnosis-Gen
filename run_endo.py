@@ -40,6 +40,7 @@ from utils.alignment_utils import make_alignment
 from utils.slot_extractors import extract_slots_with_pattern_map
 from utils.corruption_detect import PROBE_EXAMPLES, looks_corrupted
 from utils.stopper import StopAfterAdviceLine
+from utils.headB_name2idx import spec_dim_names
 
 # -----------------------------
 # Utils
@@ -1354,62 +1355,6 @@ def main():
                     pass
             pat_map[i] = list(ded.values())
         return pat_map
-    
-    def _spec_dim_names(spec):
-        """
-        Returns a list of length spec.total_dim, in exact packed-dim order.
-        For slots where we can't reliably recover class labels, we emit stable
-        placeholders so length always matches spec.total_dim.
-        """
-        names = []
-
-        # Local import to avoid circulars
-        from src.field_dict import classes_for_slot, ALLOWED_EXAM_TYPES
-
-        def _union_classes(slot: str):
-            u = []
-            seen = set()
-            for ex in ALLOWED_EXAM_TYPES:
-                for c in classes_for_slot(slot, ex):
-                    # preserve insertion order (safer than sorted for "order")
-                    if c not in seen:
-                        seen.add(c)
-                        u.append(c)
-            return u
-
-        for s in spec.slots:
-            slot_name = s.name
-            C = int(s.num_classes)
-
-            if C <= 1:
-                # binary/float-like dim
-                names.append(f"{slot_name}")
-                continue
-
-            # Try to recover class names (works for segment/lesion_type/actions/categorical/multilabel slots)
-            class_list = None
-            try:
-                class_list = _union_classes(slot_name)
-            except Exception:
-                class_list = None
-
-            # If recovered list doesn't match packed dim, fill placeholders
-            if not class_list or len(class_list) != C:
-                # stable placeholders; guarantees exact length C
-                # (don't use recovered list partially — that can silently misalign)
-                class_list = [f"__{slot_name}_{i}__" for i in range(C)]
-
-            for c in class_list:
-                names.append(f"{slot_name}:{c}")
-
-        # Hard guarantee: always match packed dim
-        if len(names) != spec.total_dim:
-            raise RuntimeError(
-                f"_spec_dim_names length mismatch: got {len(names)} but spec.total_dim={spec.total_dim}. "
-                f"This indicates a bug in spec construction or naming logic."
-            )
-
-        return names
 
     def _family_filter_indices(dim_names, include_families):
         fam_norm_map = {"segments": "segment", "segment": "segment"}
@@ -1434,6 +1379,114 @@ def main():
             except Exception:
                 pass
         return np.asarray(out, dtype=int)
+    
+    def _decode_gold_names_from_packed(y_packed_1d: torch.Tensor, spec, headb_names: list) -> list:
+        """
+        Decode gold names from packed struct vector using global headb_names (spec-ordered).
+        Works even when SlotSpec doesn't store per-slot class names.
+        """
+        names = []
+        y = y_packed_1d.detach().cpu()
+        for s in spec.slots:
+            st, ed = int(s.start_idx), int(s.end_idx)
+            v = y[st:ed]
+
+            if s.kind == "multilabel":
+                idxs = (v > 0.5).nonzero(as_tuple=False).view(-1).tolist()
+                for j in idxs:
+                    names.append(headb_names[st + j])
+            elif s.kind == "categorical":
+                j = int(torch.argmax(v).item())
+                names.append(headb_names[st + j])
+            elif s.kind == "float_min0":
+                pass
+        return names
+
+    def _topk_pred_names_for_families(
+        logits_1d: torch.Tensor,
+        spec,
+        headb_names: list,
+        families=("segment", "lesion_type", "actions"),
+        k=8,
+    ) -> dict:
+        """
+        For each multilabel family, show top-k (name, prob) using sigmoid(logits).
+        Names are looked up from global headb_names[st + idx].
+        """
+        out = {}
+        x = logits_1d.detach().cpu()
+        for s in spec.slots:
+            if s.name not in families:
+                continue
+            if s.kind != "multilabel":
+                continue
+
+            st, ed = int(s.start_idx), int(s.end_idx)
+            p = torch.sigmoid(x[st:ed])  # [C]
+            kk = min(k, p.numel())
+            vals, idxs = torch.topk(p, k=kk)
+
+            out[s.name] = [(headb_names[st + int(i)], float(v)) for i, v in zip(idxs, vals)]
+        return out
+   
+    def _decode_pred_names_from_logits(
+        logits_1d: torch.Tensor,
+        spec,
+        headb_names: list,
+        score_thresh: float,
+        exam_type: str = None,
+        FIELD_DICT=None,
+    ):
+        """
+        Decode predicted names for sample0 from logits:
+        - multilabel: sigmoid >= score_thresh
+        - categorical: argmax
+        Then apply unified-spec exam-type masking to segment dims (if enabled and FIELD_DICT provided).
+        Returns list[str] of names in headb_names space.
+        """
+        x = logits_1d.detach().cpu()
+        ybin = torch.zeros((spec.total_dim,), dtype=torch.bool)
+
+        # 1) decode by slot
+        for s in spec.slots:
+            st, ed = int(s.start_idx), int(s.end_idx)
+            if s.kind == "multilabel":
+                p = torch.sigmoid(x[st:ed])
+                ybin[st:ed] = p >= score_thresh
+            elif s.kind == "categorical":
+                j = int(torch.argmax(x[st:ed]).item())
+                ybin[st + j] = True
+            else:
+                pass
+
+        # 2) unified-spec exam-type masking for segment dims (same logic as your eval)
+        if exam_type is not None and FIELD_DICT is not None:
+            seg_slot = next((ss for ss in spec.slots if ss.name == "segment"), None)
+            if seg_slot is not None:
+                seg_st, seg_ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+
+                seg_egd = set(FIELD_DICT["segments"]["EGD"])
+                seg_col = set(FIELD_DICT["segments"]["Colonoscopy"])
+
+                # build label list from headb_names
+                seg_labels = []
+                for j in range(seg_st, seg_ed):
+                    n = headb_names[j]
+                    _, lab = (n.split(":", 1) + [""])[:2]
+                    seg_labels.append(lab)
+
+                egd_mask = torch.tensor([lab in seg_egd for lab in seg_labels], dtype=torch.bool)
+                col_mask = torch.tensor([lab in seg_col for lab in seg_labels], dtype=torch.bool)
+
+                ex_norm = str(exam_type).strip().lower()
+                if "colon" in ex_norm:
+                    ybin[seg_st:seg_ed] &= col_mask
+                elif ex_norm == "egd" or "gast" in ex_norm or "upper" in ex_norm:
+                    ybin[seg_st:seg_ed] &= egd_mask
+
+        # 3) names
+        idxs = torch.where(ybin)[0].tolist()
+        return [headb_names[i] for i in idxs]
 
     @torch.no_grad()
     def evaluate(
@@ -1472,7 +1525,7 @@ def main():
             device = torch.device(device)
 
         # 1) Build spec-ordered Head-B dim names (THIS matches labels_struct/struct_logits)
-        headb_names = _spec_dim_names(spec)  # length == spec.total_dim
+        headb_names = spec_dim_names(spec)  # length == spec.total_dim
         
         if args.debug and is_main_process:
             cat_dims = sum(
@@ -1650,7 +1703,7 @@ def main():
                     gold_texts = _decode_labels_to_text(labels_text, tok)
 
                     for i in range(show_n):
-                        log.info(f"\n================= EVAL DEBUG SAMPLE {i} =================")
+                        log.info(f"================= EVAL DEBUG SAMPLE {i} =================")
                         real_prompt_ids = input_ids[i][attention_mask[i].to(torch.bool)].tolist()
                         log.info(f"[PROMPT]: {tok.decode(real_prompt_ids, skip_special_tokens=False)[:400]!r}")
                         log.info(f"[GOLD]: {gold_texts[i]!r}")
@@ -1677,20 +1730,56 @@ def main():
                     attention_mask=orig_attention_mask
                 )
                 
-                if args.debug and b_idx == 0:
-                    log.info(
-                        f"[eval] spec.total_dim={spec.total_dim} "
-                        f"struct_logits_dim={struct_logits.shape[1]} "
-                        f"labels_struct_dim={labels_struct.shape[1]}"
-                    )
-                    assert struct_logits.shape[1] == spec.total_dim, \
-                        f"struct_logits dim {struct_logits.shape[1]} != spec.total_dim {spec.total_dim}"
+                # if args.debug and b_idx == 0:
+                #     log.info(
+                #         f"[eval] spec.total_dim={spec.total_dim} "
+                #         f"struct_logits_dim={struct_logits.shape[1]} "
+                #         f"labels_struct_dim={labels_struct.shape[1]}"
+                #     )
+                #     assert struct_logits.shape[1] == spec.total_dim, \
+                #         f"struct_logits dim {struct_logits.shape[1]} != spec.total_dim {spec.total_dim}"
 
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 logits_np = struct_logits.detach().float().cpu().numpy()
                 labels_np = labels_struct.detach().float().cpu().numpy()
                 
+                # ---- Batch-local sanity dump (B-side, sample0, first batch only) ----
+                if args.debug and b_idx == 0:
+                    try:
+                        def _get0(x):
+                            if x is None:
+                                return None
+                            if torch.is_tensor(x):
+                                x = x.detach().cpu().tolist()
+                            if isinstance(x, (list, tuple)):
+                                return x[0]
+                            return x
+
+                        ex_id0 = _get0(batch.get("ids", batch.get("id", None))) if isinstance(batch, dict) else None
+                        ex_exam0 = _get0(batch.get("exam_types", batch.get("exam_type", None))) if isinstance(batch, dict) else None
+
+                        gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
+                        topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
+
+                        predB0 = _decode_pred_names_from_logits(
+                            struct_logits[0],
+                            spec,
+                            headb_names,
+                            score_thresh=score_thresh,
+                            exam_type=ex_exam0,
+                            FIELD_DICT=FIELD_DICT,
+                        )
+
+                        log.info(f"[eval/same0] ex_id0={ex_id0} exam0={ex_exam0} score_thresh={score_thresh}")
+                        log.info(f"[eval/same0] gold_B_names0={gold0}")
+                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={topk0.get('segment', [])}")
+                        log.info(f"[eval/same0] pred_topk0(lesion_type)={topk0.get('lesion_type', [])}")
+                        log.info(f"[eval/same0] pred_topk0(actions)={topk0.get('actions', [])}")
+                        log.info(f"[eval/same0] pred_thresh_B_names0(post-mask)={predB0[:60]}")
+                    except Exception as e:
+                        log.info(f"[eval/same0] B-side sanity skipped: {type(e).__name__}: {e}")
+
                 # ---- DEBUG: gold label density on aligned dims (same space as consistency) ----
                 if args.debug and b_idx == 0:
                     if len(B_idx) > 0:
@@ -1716,20 +1805,6 @@ def main():
                     act_true = _count_in_span("actions")
                     log.info(f"[debug/label_by_slot] seg={seg_true} lesion_type={lt_true} actions={act_true}")
 
-                # ---- DEBUG: top probabilities on aligned dims (sample0) ----
-                if args.debug and b_idx == 0 and len(B_idx) > 0 and len(headb_names) > max(B_idx):
-                    probs = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -60, 60)))
-                    p0 = probs[0, B_idx]
-
-                    topk = np.argsort(-p0)[:10]
-                    top_names = [headb_names[B_idx[i]] for i in topk]
-                    top_vals = [float(p0[i]) for i in topk]
-
-                    log.info(
-                        "[debug/top_probs] " +
-                        ", ".join(f"{n}:{v:.3f}" for n, v in zip(top_names, top_vals))
-                    )
-
                 # Restrict to families for structural F1
                 Y_true_struct.append(labels_np)
                 Y_pred_struct.append(logits_np)
@@ -1740,11 +1815,17 @@ def main():
                     texts_batch = preds_text[-B:]
                     E = extract_slots_with_pattern_map(texts_batch, len(index_to_name), pattern_map)  # [B, L_E] bool
 
+                    # A extraction on SAME sample0
                     if args.debug and b_idx == 0:
-                        log.info(
-                            f"E_slots/eg={float(E.sum(axis=1).mean()):.2f} "
-                            f"dims={E.shape[1]}"
-                        )
+                        log.info(f"[eval/same0] gen_text0={texts_batch[0][:200]!r}")
+                        log.info(f"[eval/same0] E_slots/eg={float(E.sum(axis=1).mean()):.2f} dims={E.shape[1]}")
+                        try:
+                            e_idx0 = np.where(E[0])[0].tolist()
+                            a_names0_local = [index_to_name[i] for i in e_idx0] if index_to_name is not None else e_idx0
+                            log.info(f"[eval/same0] A_names0_local={a_names0_local[:60]}")
+                            log.info(f"[eval/same0] |A0|={len(a_names0_local)}")
+                        except Exception as e:
+                            log.info(f"[eval/same0] A-side sanity skipped: {type(e).__name__}: {e}")
 
                     probs = _safe_sigmoid_np(logits_np)          # [B, D] in [0,1]
                     ret = _decode_struct_binary_from_logits(
@@ -1777,7 +1858,7 @@ def main():
                     seg_labels = None
                     exam_list = None
 
-                    if getattr(args, "unified_spec", False):
+                    if args.unified_spec:
                         exam_list = batch.get("exam_types", batch.get("exam_type", None))
                         if exam_list is not None:
                             if torch.is_tensor(exam_list):
@@ -1977,8 +2058,6 @@ def main():
                 inter_names0 = sorted(set(a_names0) & set(b_names0))
 
                 # Optional: clip to avoid huge logs when baseline is dense
-                log.info(f"[eval/a2b_dbg] A_names[0]={a_names0[:30]}")
-                log.info(f"[eval/a2b_dbg] B_names[0]={b_names0[:30]}")
                 log.info(f"[eval/a2b_dbg] A∩B={inter_names0[:30]}")
                 log.info(f"[eval/a2b_dbg] |A|={len(a_names0)} |B|={len(b_names0)} |I|={len(inter_names0)}")
 
@@ -2145,6 +2224,7 @@ def main():
         global_step = 0
         did_shape_assert = False
         probe_batch_fixed = None
+        headb_names = spec_dim_names(spec)
 
         for ep in range(1, args.epochs + 1):
             train_model.train()
@@ -2172,35 +2252,73 @@ def main():
                 labels_text    = batch["labels_text"].to(device)
                 labels_struct  = batch["labels_struct"].to(device)
                 labels_eos     = batch["labels_eos"].to(device)
+                
+                # # ---- cache a fixed probe batch once (for consistent tf probe across steps) ----
+                # if args.debug and is_main_process and probe_batch_fixed is None:
+                #     keys = ["input_ids", "attention_mask", "labels_text", "input_len"]
+                #     probe_batch_fixed = {k: batch[k].detach().cpu() for k in keys}
+                #     log.info("[train_probe] cached fixed probe batch (cpu).")
+                # # ------------------------------------------------------------------------------
+                
+                # # ---- training-time sanity check for Head-A text labels (run once) ----
+                # if args.debug and not did_sanity_check:
+                #     did_sanity_check = True
 
-                # ---- cache a fixed probe batch once (for consistent tf probe across steps) ----
-                if args.debug and is_main_process and probe_batch_fixed is None:
-                    keys = ["input_ids", "attention_mask", "labels_text", "input_len"]
-                    probe_batch_fixed = {k: batch[k].detach().cpu() for k in keys}
-                    log.info("[train_probe] cached fixed probe batch (cpu).")
-                # ------------------------------------------------------------------------------
+                #     ids0      = input_ids[0].detach().cpu()
+                #     mask0     = attention_mask[0].detach().cpu()
+                #     prompt_L0 = int(batch["input_len"][0])  # # of non-pad tokens belonging to the prompt
 
-                # ---- training-time sanity check for Head-A text labels (run once) ----
+                #     # strip pads using attention_mask
+                #     padless_ids0 = [t for t, m in zip(ids0.tolist(), mask0.tolist()) if m == 1]
+
+                #     # split into [prompt | target] using input_len
+                #     prompt_ids0 = padless_ids0[:prompt_L0]
+                #     target_ids0 = padless_ids0[prompt_L0:]
+
+                #     prompt_txt0 = tok.decode(prompt_ids0, skip_special_tokens=False)
+                #     target_txt0 = tok.decode(target_ids0, skip_special_tokens=False)
+
+                #     log.info(f"[train/sanity/prompt0]\n{prompt_txt0}")
+                #     log.info(f"[train/sanity/target0]\n{target_txt0}")
+                # # ----------------------------------------------------------------------
+
+                # ---- TRAIN Head-B sanity probe: raw vs packed segments (sample0, once) ----
                 if args.debug and not did_sanity_check:
                     did_sanity_check = True
+                    try:
+                        # exam_type (python scalar)
+                        ex_exam0 = batch.get("exam_types", batch.get("exam_type", None))
+                        if torch.is_tensor(ex_exam0):
+                            ex_exam0 = ex_exam0.detach().cpu().tolist()
+                        if isinstance(ex_exam0, (list, tuple)):
+                            ex_exam0 = ex_exam0[0]
 
-                    ids0      = input_ids[0].detach().cpu()
-                    mask0     = attention_mask[0].detach().cpu()
-                    prompt_L0 = int(batch["input_len"][0])  # # of non-pad tokens belonging to the prompt
+                        # raw headB_labels (python dict)
+                        raw0 = batch.get("headB_labels", None)
+                        raw0 = raw0[0] if isinstance(raw0, (list, tuple)) else raw0
+                        seg_raw = None
+                        if isinstance(raw0, dict):
+                            seg_raw = raw0.get("segments", raw0.get("segment", None))
 
-                    # strip pads using attention_mask
-                    padless_ids0 = [t for t, m in zip(ids0.tolist(), mask0.tolist()) if m == 1]
+                        # packed labels for sample0  [D]
+                        y0 = labels_struct[0].detach().float().cpu()
 
-                    # split into [prompt | target] using input_len
-                    prompt_ids0 = padless_ids0[:prompt_L0]
-                    target_ids0 = padless_ids0[prompt_L0:]
+                        # segment span (from current spec)
+                        seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
+                        seg_names = []
+                        if seg_slot is not None:
+                            st, ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+                            on_idx = torch.where(y0[st:ed] > 0.5)[0].tolist()
+                            seg_names = [headb_names[st + j] for j in on_idx]
 
-                    prompt_txt0 = tok.decode(prompt_ids0, skip_special_tokens=False)
-                    target_txt0 = tok.decode(target_ids0, skip_special_tokens=False)
+                        # compact logging
+                        log.info(f"[train/same0] exam0={ex_exam0} raw_segments0={seg_raw}")
+                        log.info(f"[train/same0] packed_segments0(k={len(seg_names)})={seg_names[:50]}")
+                        if len(seg_names) > 50:
+                            log.info(f"[train/same0] packed_segments0(+more) ... total={len(seg_names)}")
 
-                    log.info(f"[train/sanity/prompt0]\n{prompt_txt0}")
-                    log.info(f"[train/sanity/target0]\n{target_txt0}")
-                # ----------------------------------------------------------------------
+                    except Exception as e:
+                        log.info(f"[train/same0] skipped: {type(e).__name__}: {e}")
 
                 with torch.amp.autocast(
                     device_type="cuda" if torch.cuda.is_available() else "cpu",
@@ -2327,302 +2445,302 @@ def main():
                     global_step += 1
                     did_step = True
 
-                    # --- Train-batch probe (uses actual training tensors; LEFT-PAD SAFE) ---
-                    PROBE_STEPS = {1, 5, 10, 20, 40, 80}
+                    # # --- Train-batch probe (uses actual training tensors; LEFT-PAD SAFE) ---
+                    # PROBE_STEPS = {1, 5, 10, 20, 40, 80}
 
-                    if args.debug and is_main_process and did_step and (global_step in PROBE_STEPS):
-                        log.info(f"[train_probe] ep={ep} step_in_epoch={step} gs={global_step} did_step={did_step}")
-                        # pick the same module that actually has LoRA + .generate()
-                        probe_model = train_model
-                        if hasattr(probe_model, "module"):  # DDP wrapper
-                            probe_model = probe_model.module
-                        if not hasattr(probe_model, "generate") and hasattr(probe_model, "backbone"):
-                            probe_model = probe_model.backbone
+                    # if args.debug and is_main_process and did_step and (global_step in PROBE_STEPS):
+                    #     log.info(f"[train_probe] ep={ep} step_in_epoch={step} gs={global_step} did_step={did_step}")
+                    #     # pick the same module that actually has LoRA + .generate()
+                    #     probe_model = train_model
+                    #     if hasattr(probe_model, "module"):  # DDP wrapper
+                    #         probe_model = probe_model.module
+                    #     if not hasattr(probe_model, "generate") and hasattr(probe_model, "backbone"):
+                    #         probe_model = probe_model.backbone
 
-                        # quick check LoRA is really on the probed module
-                        full_m = train_model.module if hasattr(train_model, "module") else train_model
-                        n_lora_full  = sum(1 for n, _ in full_m.named_parameters() if "lora" in n.lower())
-                        n_lora_probe = sum(1 for n, _ in probe_model.named_parameters() if "lora" in n.lower())
-                        log.info(f"[train_probe] lora_named_params full={n_lora_full} probe={n_lora_probe}")
+                    #     # quick check LoRA is really on the probed module
+                    #     full_m = train_model.module if hasattr(train_model, "module") else train_model
+                    #     n_lora_full  = sum(1 for n, _ in full_m.named_parameters() if "lora" in n.lower())
+                    #     n_lora_probe = sum(1 for n, _ in probe_model.named_parameters() if "lora" in n.lower())
+                    #     log.info(f"[train_probe] lora_named_params full={n_lora_full} probe={n_lora_probe}")
 
-                        was_training = probe_model.training
-                        probe_model.eval()
-                        device = next(probe_model.parameters()).device
+                    #     was_training = probe_model.training
+                    #     probe_model.eval()
+                    #     device = next(probe_model.parameters()).device
 
-                        try:
-                            # Use a fixed probe batch (cached from first seen batch) so probe is comparable across steps
-                            b = probe_batch_fixed if probe_batch_fixed is not None else batch
+                    #     try:
+                    #         # Use a fixed probe batch (cached from first seen batch) so probe is comparable across steps
+                    #         b = probe_batch_fixed if probe_batch_fixed is not None else batch
 
-                            # Decode / alignment on CPU
-                            input_len = int(b["input_len"][0])  # unpadded prompt length (kept_inp)
+                    #         # Decode / alignment on CPU
+                    #         input_len = int(b["input_len"][0])  # unpadded prompt length (kept_inp)
 
-                            ids0 = b["input_ids"][0].detach().cpu()        # [L]
-                            msk0 = b["attention_mask"][0].detach().cpu()   # [L]
-                            lab0 = b["labels_text"][0].detach().cpu()      # [L]
+                    #         ids0 = b["input_ids"][0].detach().cpu()        # [L]
+                    #         msk0 = b["attention_mask"][0].detach().cpu()   # [L]
+                    #         lab0 = b["labels_text"][0].detach().cpu()      # [L]
 
-                            # --- Check A: ensure we NEVER supervise pad positions ---
-                            if global_step == 1 and is_main_process:
-                                pad_lab = lab0[msk0 == 0]
-                                bad = pad_lab[pad_lab != -100]
-                                assert bad.numel() == 0, f"[align] supervised tokens on PAD positions: {bad[:10].tolist()}"
+                    #         # --- Check A: ensure we NEVER supervise pad positions ---
+                    #         if global_step == 1 and is_main_process:
+                    #             pad_lab = lab0[msk0 == 0]
+                    #             bad = pad_lab[pad_lab != -100]
+                    #             assert bad.numel() == 0, f"[align] supervised tokens on PAD positions: {bad[:10].tolist()}"
 
-                            # Teacher-forcing tensors on device
-                            one_ids  = b["input_ids"][:1].to(device)
-                            one_attn = b["attention_mask"][:1].to(device)
-                            lab      = b["labels_text"][:1].to(device)
+                    #         # Teacher-forcing tensors on device
+                    #         one_ids  = b["input_ids"][:1].to(device)
+                    #         one_attn = b["attention_mask"][:1].to(device)
+                    #         lab      = b["labels_text"][:1].to(device)
 
-                            L = int(ids0.numel())
-                            assert 0 < input_len <= L, f"[train_probe] bad input_len={input_len} L={L}"
+                    #         L = int(ids0.numel())
+                    #         assert 0 < input_len <= L, f"[train_probe] bad input_len={input_len} L={L}"
 
-                            # left pad count: attention_mask==0 prefix
-                            need = int((msk0 == 0).sum().item())
-                            assert 0 <= need <= L, f"[train_probe] bad need={need} L={L}"
-                            assert need + input_len <= L, f"[train_probe] bad slice: need={need} input_len={input_len} L={L}"
+                    #         # left pad count: attention_mask==0 prefix
+                    #         need = int((msk0 == 0).sum().item())
+                    #         assert 0 <= need <= L, f"[train_probe] bad need={need} L={L}"
+                    #         assert need + input_len <= L, f"[train_probe] bad slice: need={need} input_len={input_len} L={L}"
 
-                            # Slice the real prompt region (drop left pads)
-                            prompt_ids_cpu  = ids0[need : need + input_len]
-                            prompt_attn_cpu = msk0[need : need + input_len]
+                    #         # Slice the real prompt region (drop left pads)
+                    #         prompt_ids_cpu  = ids0[need : need + input_len]
+                    #         prompt_attn_cpu = msk0[need : need + input_len]
 
-                            assert int(prompt_ids_cpu.numel()) == input_len, "[train_probe] prompt width mismatch"
-                            assert int(prompt_attn_cpu.numel()) == input_len, "[train_probe] attn/prompt mismatch"
+                    #         assert int(prompt_ids_cpu.numel()) == input_len, "[train_probe] prompt width mismatch"
+                    #         assert int(prompt_attn_cpu.numel()) == input_len, "[train_probe] attn/prompt mismatch"
 
-                            log.info(f"[train_probe] GS={global_step} need={need} input_len={input_len} prompt_shape={(1, input_len)}")
-                            log.info(f"[train_probe] PROMPT_TAIL={tok.decode(prompt_ids_cpu.tolist()[-120:], skip_special_tokens=False)!r}")
+                    #         log.info(f"[train_probe] GS={global_step} need={need} input_len={input_len} prompt_shape={(1, input_len)}")
+                    #         log.info(f"[train_probe] PROMPT_TAIL={tok.decode(prompt_ids_cpu.tolist()[-120:], skip_special_tokens=False)!r}")
 
-                            with torch.no_grad():
-                                out = probe_model(input_ids=one_ids, attention_mask=one_attn)
+                    #         with torch.no_grad():
+                    #             out = probe_model(input_ids=one_ids, attention_mask=one_attn)
 
-                                if isinstance(out, (tuple, list)):
-                                    lm_logits = out[0]
-                                else:
-                                    lm_logits = out.logits  # [1, L, V]
+                    #             if isinstance(out, (tuple, list)):
+                    #                 lm_logits = out[0]
+                    #             else:
+                    #                 lm_logits = out.logits  # [1, L, V]
 
-                                # ---- CORRECT CAUSAL SHIFT ----
-                                # logits at t predict token at t+1
-                                shift_logits = lm_logits[:, :-1, :]    # [1, L-1, V]
-                                shift_labels = lab[:, 1:]              # [1, L-1]
-                                shift_mask   = (shift_labels != -100)
+                    #             # ---- CORRECT CAUSAL SHIFT ----
+                    #             # logits at t predict token at t+1
+                    #             shift_logits = lm_logits[:, :-1, :]    # [1, L-1, V]
+                    #             shift_labels = lab[:, 1:]              # [1, L-1]
+                    #             shift_mask   = (shift_labels != -100)
 
-                                pred = shift_logits.argmax(dim=-1)     # [1, L-1]
-                                has_lab = bool(shift_mask.any().item())
+                    #             pred = shift_logits.argmax(dim=-1)     # [1, L-1]
+                    #             has_lab = bool(shift_mask.any().item())
 
-                                acc = (pred[shift_mask] == shift_labels[shift_mask]).float().mean().item() if has_lab else 0.0
+                    #             acc = (pred[shift_mask] == shift_labels[shift_mask]).float().mean().item() if has_lab else 0.0
 
-                                logp = torch.log_softmax(shift_logits, dim=-1)
-                                nll_tok = -logp.gather(-1, shift_labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-                                nll = nll_tok[shift_mask].mean().item() if has_lab else 0.0
+                    #             logp = torch.log_softmax(shift_logits, dim=-1)
+                    #             nll_tok = -logp.gather(-1, shift_labels.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                    #             nll = nll_tok[shift_mask].mean().item() if has_lab else 0.0
 
-                                # ---- Check C: compute CE in the same style as total_loss should do ----
-                                # (make sure: import torch.nn.functional as F  is at file top)
+                    #             # ---- Check C: compute CE in the same style as total_loss should do ----
+                    #             # (make sure: import torch.nn.functional as F  is at file top)
 
-                                if has_lab:
-                                    ce = F.cross_entropy(
-                                        shift_logits.reshape(-1, shift_logits.size(-1)),
-                                        shift_labels.reshape(-1),
-                                        ignore_index=-100,
-                                        reduction="mean",
-                                    ).item()
-                                    log.info(
-                                        f"[tf_loss_cmp] ce_F={ce:.4f} "
-                                        f"nll_shifted={nll:.4f} "
-                                        f"diff={ce - nll:+.4f}"
-                                    )
-                                else:
-                                    log.info("[tf_loss_cmp] skip: no labeled tokens")
+                    #             if has_lab:
+                    #                 ce = F.cross_entropy(
+                    #                     shift_logits.reshape(-1, shift_logits.size(-1)),
+                    #                     shift_labels.reshape(-1),
+                    #                     ignore_index=-100,
+                    #                     reduction="mean",
+                    #                 ).item()
+                    #                 log.info(
+                    #                     f"[tf_loss_cmp] ce_F={ce:.4f} "
+                    #                     f"nll_shifted={nll:.4f} "
+                    #                     f"diff={ce - nll:+.4f}"
+                    #                 )
+                    #             else:
+                    #                 log.info("[tf_loss_cmp] skip: no labeled tokens")
 
-                                log.info(
-                                    f"[tf_loss_cmp] parts_L_text={float(parts['L_text']):.4f} "
-                                    f"parts_L_total={float(parts['L_total']):.4f}"
-                                )
+                    #             log.info(
+                    #                 f"[tf_loss_cmp] parts_L_text={float(parts['L_text']):.4f} "
+                    #                 f"parts_L_total={float(parts['L_total']):.4f}"
+                    #             )
 
-                                # ---- FIRST LABELED TOKEN (correct index) ----
-                                # first_pos is in ORIGINAL lab indexing
-                                pos0 = (lab[0] != -100).nonzero(as_tuple=False)
-                                first_pos = int(pos0[0].item()) if pos0.numel() else None
+                    #             # ---- FIRST LABELED TOKEN (correct index) ----
+                    #             # first_pos is in ORIGINAL lab indexing
+                    #             pos0 = (lab[0] != -100).nonzero(as_tuple=False)
+                    #             first_pos = int(pos0[0].item()) if pos0.numel() else None
 
-                                if first_pos is not None and first_pos > 0:
-                                    j = first_pos - 1  # shift index where logits predict label at first_pos
-                                    gold_id = int(lab[0, first_pos].item())
-                                    gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+                    #             if first_pos is not None and first_pos > 0:
+                    #                 j = first_pos - 1  # shift index where logits predict label at first_pos
+                    #                 gold_id = int(lab[0, first_pos].item())
+                    #                 gold_tok = tok.decode([gold_id], skip_special_tokens=False)
 
-                                    pred_id = int(pred[0, j].item())
-                                    pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                    #                 pred_id = int(pred[0, j].item())
+                    #                 pred_tok = tok.decode([pred_id], skip_special_tokens=False)
 
-                                    gold_lp = float(logp[0, j, gold_id].item())
+                    #                 gold_lp = float(logp[0, j, gold_id].item())
 
-                                    log.info(f"[tf_gold] first_pos={first_pos} j={j} gold_id={gold_id} gold_tok={gold_tok!r} top1={pred_tok!r} gold_lp={gold_lp:.2f}")
+                    #                 log.info(f"[tf_gold] first_pos={first_pos} j={j} gold_id={gold_id} gold_tok={gold_tok!r} top1={pred_tok!r} gold_lp={gold_lp:.2f}")
 
-                                    first_gold = gold_tok
-                                    first_pred = pred_tok
-                                    first_logp = gold_lp
-                                else:
-                                    first_gold, first_pred, first_logp = None, None, float("nan")
+                    #                 first_gold = gold_tok
+                    #                 first_pred = pred_tok
+                    #                 first_logp = gold_lp
+                    #             else:
+                    #                 first_gold, first_pred, first_logp = None, None, float("nan")
 
-                                log.info(
-                                    f"[tf] acc_shifted={acc:.3f} nll_shifted={nll:.3f} labeled={int(shift_mask.sum().item())} "
-                                    f"first_pos={first_pos} first_gold={first_gold!r} first_pred={first_pred!r} first_logp={first_logp:.3f}"
-                                )
+                    #             log.info(
+                    #                 f"[tf] acc_shifted={acc:.3f} nll_shifted={nll:.3f} labeled={int(shift_mask.sum().item())} "
+                    #                 f"first_pos={first_pos} first_gold={first_gold!r} first_pred={first_pred!r} first_logp={first_logp:.3f}"
+                    #             )
                                 
-                                # ---- Probe around the gold "建议" token ----
-                                try:
-                                    suggest_ids = tok.encode("建议", add_special_tokens=False)
+                    #             # ---- Probe around the gold "建议" token ----
+                    #             try:
+                    #                 suggest_ids = tok.encode("建议", add_special_tokens=False)
 
-                                    # ================= SINGLE-TOKEN CASE =================
-                                    if len(suggest_ids) == 1:
-                                        sid = int(suggest_ids[0])
-                                        pos_s = (lab[0] == sid).nonzero(as_tuple=False).squeeze(-1)
+                    #                 # ================= SINGLE-TOKEN CASE =================
+                    #                 if len(suggest_ids) == 1:
+                    #                     sid = int(suggest_ids[0])
+                    #                     pos_s = (lab[0] == sid).nonzero(as_tuple=False).squeeze(-1)
 
-                                        if pos_s.numel() > 0:
-                                            p = int(pos_s[0].item())      # label index
-                                            j = p - 1                     # shifted logit index
+                    #                     if pos_s.numel() > 0:
+                    #                         p = int(pos_s[0].item())      # label index
+                    #                         j = p - 1                     # shifted logit index
 
-                                            if not (0 <= j < pred.size(1)):
-                                                log.info(
-                                                    f"[tf_suggest][single] skip: p={p} j={j} pred_len={pred.size(1)}"
-                                                )
-                                            else:
-                                                pred_id = int(pred[0, j].item())
-                                                gold_id = sid
+                    #                         if not (0 <= j < pred.size(1)):
+                    #                             log.info(
+                    #                                 f"[tf_suggest][single] skip: p={p} j={j} pred_len={pred.size(1)}"
+                    #                             )
+                    #                         else:
+                    #                             pred_id = int(pred[0, j].item())
+                    #                             gold_id = sid
 
-                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
-                                                gold_tok = tok.decode([gold_id], skip_special_tokens=False)
-                                                gold_lp  = float(logp[0, j, gold_id].item())
+                    #                             pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                    #                             gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+                    #                             gold_lp  = float(logp[0, j, gold_id].item())
 
-                                                log.info(
-                                                    f"[tf_suggest][single] p={p} "
-                                                    f"gold={gold_tok!r} pred={pred_tok!r} "
-                                                    f"gold_lp={gold_lp:.2f}"
-                                                )
+                    #                             log.info(
+                    #                                 f"[tf_suggest][single] p={p} "
+                    #                                 f"gold={gold_tok!r} pred={pred_tok!r} "
+                    #                                 f"gold_lp={gold_lp:.2f}"
+                    #                             )
 
-                                        else:
-                                            log.info("[tf_suggest][single] no '建议' token found in this example")
+                    #                     else:
+                    #                         log.info("[tf_suggest][single] no '建议' token found in this example")
 
-                                    # ================= MULTI-TOKEN CASE =================
-                                    elif len(suggest_ids) > 1:
-                                        lab_ids = lab[0].tolist()
-                                        match_p = None
-                                        for i in range(len(lab_ids) - len(suggest_ids) + 1):
-                                            if lab_ids[i : i + len(suggest_ids)] == suggest_ids:
-                                                match_p = i
-                                                break
+                    #                 # ================= MULTI-TOKEN CASE =================
+                    #                 elif len(suggest_ids) > 1:
+                    #                     lab_ids = lab[0].tolist()
+                    #                     match_p = None
+                    #                     for i in range(len(lab_ids) - len(suggest_ids) + 1):
+                    #                         if lab_ids[i : i + len(suggest_ids)] == suggest_ids:
+                    #                             match_p = i
+                    #                             break
 
-                                        if match_p is None:
-                                            log.info(f"[tf_suggest][multi] '建议' sequence not found: ids={suggest_ids}")
-                                        else:
-                                            p = match_p
-                                            j = p - 1
+                    #                     if match_p is None:
+                    #                         log.info(f"[tf_suggest][multi] '建议' sequence not found: ids={suggest_ids}")
+                    #                     else:
+                    #                         p = match_p
+                    #                         j = p - 1
 
-                                            if not (0 <= j < pred.size(1)):
-                                                log.info(
-                                                    f"[tf_suggest][multi] skip: p={p} j={j} pred_len={pred.size(1)}"
-                                                )
-                                            else:
-                                                gold_id = int(suggest_ids[0])   # probe first subtoken
-                                                pred_id = int(pred[0, j].item())
+                    #                         if not (0 <= j < pred.size(1)):
+                    #                             log.info(
+                    #                                 f"[tf_suggest][multi] skip: p={p} j={j} pred_len={pred.size(1)}"
+                    #                             )
+                    #                         else:
+                    #                             gold_id = int(suggest_ids[0])   # probe first subtoken
+                    #                             pred_id = int(pred[0, j].item())
 
-                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
-                                                gold_tok = tok.decode([gold_id], skip_special_tokens=False)
-                                                gold_lp  = float(logp[0, j, gold_id].item())
+                    #                             pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                    #                             gold_tok = tok.decode([gold_id], skip_special_tokens=False)
+                    #                             gold_lp  = float(logp[0, j, gold_id].item())
 
-                                                log.info(
-                                                    f"[tf_suggest][multi] p={p} "
-                                                    f"gold={gold_tok!r} pred={pred_tok!r} "
-                                                    f"gold_lp(first)={gold_lp:.2f} "
-                                                    f"ids={suggest_ids}"
-                                                )
+                    #                             log.info(
+                    #                                 f"[tf_suggest][multi] p={p} "
+                    #                                 f"gold={gold_tok!r} pred={pred_tok!r} "
+                    #                                 f"gold_lp(first)={gold_lp:.2f} "
+                    #                                 f"ids={suggest_ids}"
+                    #                             )
 
-                                    else:
-                                        log.info("[tf_suggest] empty tokenization for '建议' (unexpected)")
+                    #                 else:
+                    #                     log.info("[tf_suggest] empty tokenization for '建议' (unexpected)")
 
-                                except Exception as e:
-                                    log.warning(f"[tf_suggest] probe failed: {e}")
+                    #             except Exception as e:
+                    #                 log.warning(f"[tf_suggest] probe failed: {e}")
                                 
-                                # ---- Probe around the gold EOS token ----
-                                try:
-                                    im_end_id = tok.convert_tokens_to_ids("<|endoftext|>")
-                                    unk = getattr(tok, "unk_token_id", None)
+                    #             # ---- Probe around the gold EOS token ----
+                    #             try:
+                    #                 im_end_id = tok.convert_tokens_to_ids("<|endoftext|>")
+                    #                 unk = getattr(tok, "unk_token_id", None)
 
-                                    if not isinstance(im_end_id, int) or im_end_id < 0 or (unk is not None and im_end_id == int(unk)):
-                                        log.info(f"[tf_EOS] skip: bad im_end_id={im_end_id} unk={unk}")
-                                    else:
-                                        pos_e = (lab[0] == int(im_end_id)).nonzero(as_tuple=False).squeeze(-1)
+                    #                 if not isinstance(im_end_id, int) or im_end_id < 0 or (unk is not None and im_end_id == int(unk)):
+                    #                     log.info(f"[tf_EOS] skip: bad im_end_id={im_end_id} unk={unk}")
+                    #                 else:
+                    #                     pos_e = (lab[0] == int(im_end_id)).nonzero(as_tuple=False).squeeze(-1)
 
-                                        if pos_e.numel() > 0:
-                                            p = int(pos_e[0].item())   # label index where gold is <|im_end|>
-                                            j = p - 1                  # shifted logit index
+                    #                     if pos_e.numel() > 0:
+                    #                         p = int(pos_e[0].item())   # label index where gold is <|im_end|>
+                    #                         j = p - 1                  # shifted logit index
 
-                                            if not (0 <= j < pred.size(1)):
-                                                log.info(f"[tf_EOS] skip: p={p} j={j} pred_len={pred.size(1)}")
-                                            else:
-                                                pred_id = int(pred[0, j].item())
-                                                pred_tok = tok.decode([pred_id], skip_special_tokens=False)
+                    #                         if not (0 <= j < pred.size(1)):
+                    #                             log.info(f"[tf_EOS] skip: p={p} j={j} pred_len={pred.size(1)}")
+                    #                         else:
+                    #                             pred_id = int(pred[0, j].item())
+                    #                             pred_tok = tok.decode([pred_id], skip_special_tokens=False)
 
-                                                gold_lp = float(logp[0, j, int(im_end_id)].item())
-                                                gold_tok = tok.decode([int(im_end_id)], skip_special_tokens=False)
+                    #                             gold_lp = float(logp[0, j, int(im_end_id)].item())
+                    #                             gold_tok = tok.decode([int(im_end_id)], skip_special_tokens=False)
 
-                                                log.info(
-                                                    f"[tf_EOS] p={p} gold={gold_tok!r} pred={pred_tok!r} gold_lp={gold_lp:.2f}"
-                                                )
+                    #                             log.info(
+                    #                                 f"[tf_EOS] p={p} gold={gold_tok!r} pred={pred_tok!r} gold_lp={gold_lp:.2f}"
+                    #                             )
 
-                                        else:
-                                            log.info("[tf_EOS] no EOS token found in this example")
+                    #                     else:
+                    #                         log.info("[tf_EOS] no EOS token found in this example")
 
-                                except Exception as e:
-                                    log.warning(f"[tf_EOS] probe failed: {e}")
+                    #             except Exception as e:
+                    #                 log.warning(f"[tf_EOS] probe failed: {e}")
 
-                                # log input context around the first supervised token
-                                if first_pos is not None:
-                                    src_pos = first_pos - 1  # logits position that predicts label at first_pos
-                                    if 0 <= src_pos < one_ids.size(1):
-                                        prev_in = tok.decode([int(one_ids[0, src_pos - 1].item())], skip_special_tokens=False) if src_pos - 1 >= 0 else None
-                                        cur_in  = tok.decode([int(one_ids[0, src_pos].item())],     skip_special_tokens=False)
-                                        nxt_in  = tok.decode([int(one_ids[0, src_pos + 1].item())], skip_special_tokens=False) if src_pos + 1 < one_ids.size(1) else None
-                                        log.info(f"[tf_ctx] src_pos={src_pos} prev_in={prev_in!r} cur_in={cur_in!r} next_in={nxt_in!r} (predicts first_gold)")
+                    #             # log input context around the first supervised token
+                    #             if first_pos is not None:
+                    #                 src_pos = first_pos - 1  # logits position that predicts label at first_pos
+                    #                 if 0 <= src_pos < one_ids.size(1):
+                    #                     prev_in = tok.decode([int(one_ids[0, src_pos - 1].item())], skip_special_tokens=False) if src_pos - 1 >= 0 else None
+                    #                     cur_in  = tok.decode([int(one_ids[0, src_pos].item())],     skip_special_tokens=False)
+                    #                     nxt_in  = tok.decode([int(one_ids[0, src_pos + 1].item())], skip_special_tokens=False) if src_pos + 1 < one_ids.size(1) else None
+                    #                     log.info(f"[tf_ctx] src_pos={src_pos} prev_in={prev_in!r} cur_in={cur_in!r} next_in={nxt_in!r} (predicts first_gold)")
 
-                            # keep as a guard, not a log spam
-                            if global_step == 1:
-                                first_lab = int((lab0 != -100).nonzero(as_tuple=False)[0].item())
-                                assert first_lab == need + input_len, f"[align_regress] first_lab={first_lab} exp={need+input_len}"
+                    #         # keep as a guard, not a log spam
+                    #         if global_step == 1:
+                    #             first_lab = int((lab0 != -100).nonzero(as_tuple=False)[0].item())
+                    #             assert first_lab == need + input_len, f"[align_regress] first_lab={first_lab} exp={need+input_len}"
 
-                            # # Move prompt to device for generation
-                            # prompt_ids  = prompt_ids_cpu.unsqueeze(0).to(device)
-                            # prompt_attn = prompt_attn_cpu.unsqueeze(0).to(device)
+                    #         # # Move prompt to device for generation
+                    #         # prompt_ids  = prompt_ids_cpu.unsqueeze(0).to(device)
+                    #         # prompt_attn = prompt_attn_cpu.unsqueeze(0).to(device)
 
-                            # # generate using the same path as eval (EOS list + stopping + trimming)
-                            # pred_texts, raw_texts = _generate_from_prompt_ids(
-                            #     model=probe_model,
-                            #     tok=tok,
-                            #     prompt_ids=prompt_ids,
-                            #     attention_mask=prompt_attn,
-                            #     input_len=input_len,
-                            #     max_new_tokens=args.max_target,
-                            #     args=args,
-                            # )
+                    #         # # generate using the same path as eval (EOS list + stopping + trimming)
+                    #         # pred_texts, raw_texts = _generate_from_prompt_ids(
+                    #         #     model=probe_model,
+                    #         #     tok=tok,
+                    #         #     prompt_ids=prompt_ids,
+                    #         #     attention_mask=prompt_attn,
+                    #         #     input_len=input_len,
+                    #         #     max_new_tokens=args.max_target,
+                    #         #     args=args,
+                    #         # )
 
-                            # log.info(f"[train_probe] RAW={raw_texts[0]!r}")
-                            # log.info(f"[train_probe] PRED={pred_texts[0]!r}")
+                    #         # log.info(f"[train_probe] RAW={raw_texts[0]!r}")
+                    #         # log.info(f"[train_probe] PRED={pred_texts[0]!r}")
 
-                            # Optional corruption kill-switch (enable if you want)
-                            # if looks_corrupted(pred_texts[0]):
-                            #     log.error(f"[train_probe] DETECTED CORRUPTION at global_step={global_step}")
-                            #     raise SystemExit("LoRA divergence detected")
+                    #         # Optional corruption kill-switch (enable if you want)
+                    #         # if looks_corrupted(pred_texts[0]):
+                    #         #     log.error(f"[train_probe] DETECTED CORRUPTION at global_step={global_step}")
+                    #         #     raise SystemExit("LoRA divergence detected")
 
-                            # GOLD: supervised span from labels_text (ignore -100)
-                            gold_ids = lab0[lab0 != -100].tolist()
-                            gold = tok.decode(gold_ids, skip_special_tokens=True)
-                            gold_sup = tok.decode(gold_ids, skip_special_tokens=False)
+                    #         # GOLD: supervised span from labels_text (ignore -100)
+                    #         gold_ids = lab0[lab0 != -100].tolist()
+                    #         gold = tok.decode(gold_ids, skip_special_tokens=True)
+                    #         gold_sup = tok.decode(gold_ids, skip_special_tokens=False)
 
-                            log.info(f"[train_probe] GOLD={gold!r}")
-                            log.info(f"[train_probe] SUPERVISED_TEXT_HEAD={gold_sup[:300]!r}")
-                            log.info(
-                                f"[train_probe] SUPERVISED_TEXT_HAS_SUGGEST={('建议：' in gold_sup)} "
-                                f"len={len(gold_ids)}"
-                            )
+                    #         log.info(f"[train_probe] GOLD={gold!r}")
+                    #         log.info(f"[train_probe] SUPERVISED_TEXT_HEAD={gold_sup[:300]!r}")
+                    #         log.info(
+                    #             f"[train_probe] SUPERVISED_TEXT_HAS_SUGGEST={('建议：' in gold_sup)} "
+                    #             f"len={len(gold_ids)}"
+                    #         )
 
-                        finally:
-                            if was_training:
-                                probe_model.train()
-                    # --- end train-batch probe ---
+                    #     finally:
+                    #         if was_training:
+                    #             probe_model.train()
+                    # # --- end train-batch probe ---
 
                 # running stats (accumulate per OPTIMIZER step)
                 if did_step:

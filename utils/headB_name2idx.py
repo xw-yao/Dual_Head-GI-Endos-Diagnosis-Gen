@@ -1,39 +1,51 @@
 # utils/headB_name2idx.py
 
-from typing import List
-from src.schema import build_struct_spec, _get_classes 
+from src.field_dict import classes_for_slot, ALLOWED_EXAM_TYPES
 
-def headb_names_from_spec(spec: "StructSpec") -> List[str]:
-    """
-    Flatten the given StructSpec into a list of canonical column names in EXACT model order.
-    Naming rules:
-      - categorical/multilabel:  f"{slot}:{class_label}"
-      - ordinal/range-like:      f"{slot}:{k}" for k in 0..C-1 (when classes are not explicitly provided)
-      - float_min0:              f"{slot}:value"
-    """
-    names: List[str] = []
-    for s in spec.slots:
-        if s.kind in ("categorical", "multilabel"):
-            classes = _get_classes(s.name, None)  # exam already resolved when spec was built
-            # Fallback: some slots (e.g., bbps_*, withdrawal_time bucketed, etc.) may not return explicit classes
-            if not classes or len(classes) != s.num_classes:
-                classes = [str(k) for k in range(s.num_classes)]
-            for lab in classes:
-                names.append(f"{s.name}:{lab}")
+def spec_dim_names(spec):
+        """
+        Returns a list of length spec.total_dim, in exact packed-dim order.
+        For slots where we can't reliably recover class labels, we emit stable
+        placeholders so length always matches spec.total_dim.
+        """
+        names = []
 
-        elif s.kind == "float_min0":
-            names.append(f"{s.name}:value")
+        def _union_classes(slot: str):
+            u = set()
+            for ex in ALLOWED_EXAM_TYPES:
+                u.update(classes_for_slot(slot, ex))
+            return sorted(u)
 
-        else:
-            # Generic fallback for any other kinds: enumerate 0..C-1
-            for k in range(s.num_classes):
-                names.append(f"{s.name}:{k}")
-    return names
+        for s in spec.slots:
+            slot_name = s.name
+            C = int(s.num_classes)
 
-def headb_names_union(FD: dict) -> list[str]:
-    spec_all = build_struct_spec(exam_type_scoped=False)["ALL"]
-    return headb_names_from_spec(spec_all)
+            if C <= 1:
+                # binary/float-like dim
+                names.append(f"{slot_name}")
+                continue
 
-def headb_names_by_exam(FD: dict) -> dict[str, list[str]]:
-    specs = build_struct_spec(exam_type_scoped=True)
-    return {exam: headb_names_from_spec(spec) for exam, spec in specs.items()}
+            # Try to recover class names (works for segment/lesion_type/actions/categorical/multilabel slots)
+            class_list = None
+            try:
+                class_list = _union_classes(slot_name)
+            except Exception:
+                class_list = None
+
+            # If recovered list doesn't match packed dim, fill placeholders
+            if not class_list or len(class_list) != C:
+                # stable placeholders; guarantees exact length C
+                # (don't use recovered list partially — that can silently misalign)
+                class_list = [f"__{slot_name}_{i}__" for i in range(C)]
+
+            for c in class_list:
+                names.append(f"{slot_name}:{c}")
+
+        # Hard guarantee: always match packed dim
+        if len(names) != spec.total_dim:
+            raise RuntimeError(
+                f"_spec_dim_names length mismatch: got {len(names)} but spec.total_dim={spec.total_dim}. "
+                f"This indicates a bug in spec construction or naming logic."
+            )
+
+        return names
