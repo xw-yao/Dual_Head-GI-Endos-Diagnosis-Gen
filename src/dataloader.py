@@ -10,9 +10,16 @@ def collate_fn(batch):
     labels_text    = torch.stack([b["labels_text"] for b in batch], dim=0)
     labels_struct  = torch.stack([b["labels_struct"] for b in batch], dim=0)
     labels_eos     = torch.stack([b["labels_eos"] for b in batch], dim=0)
-    exam_types     = [b["exam_type"] for b in batch]
-    
-    input_len = torch.tensor([int(b.get("input_len", 0)) for b in batch], dtype=torch.long)
+
+    # keep exam types as python list (used for masking / debug)
+    exam_types = [b.get("exam_type", "UNKNOWN") for b in batch]
+
+    # lengths as tensors (handy for probes)
+    input_len  = torch.tensor([int(b.get("input_len", 0)) for b in batch], dtype=torch.long)
+    target_len = torch.tensor([int(b.get("target_len", 0)) for b in batch], dtype=torch.long)
+
+    # passthrough raw headB labels for sanity probes (list[dict] or list[None])
+    headB_labels = [b.get("headB_labels", None) for b in batch]
 
     return {
         "exam_types": exam_types,
@@ -22,6 +29,8 @@ def collate_fn(batch):
         "labels_struct": labels_struct,
         "labels_eos": labels_eos,
         "input_len": input_len,
+        "target_len": target_len,
+        "headB_labels": headB_labels,
     }
 
 def make_dataloader(dataset, batch_size=4, shuffle=True, num_workers=0):

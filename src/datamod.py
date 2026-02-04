@@ -9,6 +9,7 @@ from typing import Dict, Any, Optional, List
 from .schema import StructSpec
 from .field_dict import ALLOWED_EXAM_TYPES, classes_for_slot
 from utils.headB_name2idx import spec_dim_names
+from utils.schema_utils import labels_eos_from_struct
 
 PAD_IGNORE = -100  # for LM loss only
 
@@ -144,7 +145,6 @@ def _to_ids(x):
             return x[0]
         return x
     raise TypeError(f"Unexpected chat_template return type: {type(x)}")
-
 
 # ---------------- dataset ----------------
 class EndoDataset(Dataset):
@@ -349,19 +349,40 @@ class EndoDataset(Dataset):
                 f"[EndoDataset] Bad exam_type_id at idx={idx}: {exam_raw!r}"
             )
         
-        spec_key  = "ALL" if self._unified else exam_norm
-        spec      = self._spec_for_exam(spec_key)
+        spec      = self._spec_for_exam(exam_norm)
 
         labels_struct = pack_struct_labels(r["headB_labels"], spec, exam_norm)
-        labels_eos    = make_eos_targets(r["headB_labels"], spec)
+        # IMPORTANT: derive slot presence from what actually got packed.
+        # This prevents "missing categorical slots" from being supervised as class-0.
+        labels_eos = labels_eos_from_struct(labels_struct.unsqueeze(0), spec)[0]
+
+        # ---- SANITY ASSERT: per-slot one-hot integrity (one-time / debug-safe)
+        # Catches label leakage, stale buffers, or wrong span indexing.
+        y = labels_struct
+        for s in spec.slots:
+            if s.kind in ("categorical", "ordinal_0_3", "range_0_9"):
+                st, ed = int(s.start_idx), int(s.end_idx)
+                v = y[st:ed]
+                # allow either: absent (all zeros) OR exactly one active
+                cnt = int((v > 0.5).sum().item())
+                if cnt > 1:
+                    raise AssertionError(
+                        f"[STRUCT_SANITY] slot='{s.name}' "
+                        f"kind={s.kind} active={cnt} "
+                        f"exam={exam_norm} "
+                        f"indices={list((v > 0.5).nonzero(as_tuple=False).view(-1).tolist())} "
+                        f"values={v.tolist()}"
+                    )
 
         # keep per-example exam type ALWAYS (for masking)
         exam_item = exam_norm if exam_norm is not None else "UNKNOWN"
+        
+        headB = _ensure_dict(r.get("headB_labels", {}))
 
         return {
             # per-example type (what eval needs)
             "exam_type": exam_item,          # keep existing key name
-            "exam_types": exam_item,         # optional: add explicit plural key if your collate expects it
+            "exam_types": [exam_item],         # optional: add explicit plural key if your collate expects it
             # (you can keep only one of these; see note below)
 
             "input_ids": input_ids,
@@ -371,6 +392,7 @@ class EndoDataset(Dataset):
             "labels_eos": labels_eos,
             "input_len": len(kept_inp),
             "target_len": len(kept_tgt),
+            "headB_labels": headB,
         }
 
 # ---------------- label packing ----------------
@@ -458,9 +480,14 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
 
     # --- cache union-dim names -> index map on the spec object ---
     if not hasattr(spec, "_name_to_idx"):
-        names = spec_dim_names(spec)  # must be EXACT length spec.total_dim in packed order
+        names = spec_dim_names(spec, exam_type) # must be EXACT length spec.total_dim in packed order
         spec._name_to_idx = {n: i for i, n in enumerate(names)}
     name_to_idx = spec._name_to_idx
+
+    # Cache slot lookup for packing ordinal/range by index
+    if not hasattr(spec, "_slot_by_name"):
+        spec._slot_by_name = {s.name: s for s in spec.slots}
+    slot_by_name = spec._slot_by_name
 
     def set_by_label(slot: str, lab: str):
         lab = str(lab).strip()
@@ -470,6 +497,20 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
         j = name_to_idx.get(key)
         if j is not None:
             y[j] = 1.0
+    
+    def set_by_index(slot: str, idx: int):
+        """For ordinal/range slots whose classes are implicit 0..K-1."""
+        s = slot_by_name.get(slot, None)
+        if s is None:
+            return
+        st, ed = int(s.start_idx), int(s.end_idx)
+        K = ed - st
+        try:
+            ii = int(idx)
+        except Exception:
+            return
+        if 0 <= ii < K:
+            y[st + ii] = 1.0
 
     def ids_to_labels(slot: str, ids):
         """Map integer ids (scoped ordering) -> string labels using per-exam class list."""
@@ -561,8 +602,17 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
             # (prevents accidental packing of unknown keys)
             if v is None:
                 continue
-            if isinstance(v, (int, float)):
-                for lab in ids_to_labels(k, [v]):
+            # If slot exists, decide packing based on slot kind
+            s = slot_by_name.get(k, None)
+            if s is None:
+                continue
+            if s.kind in ("ordinal_0_3", "range_0_9"):
+                # e.g. bbps_right=2 -> one-hot at offset 2 within its span
+                set_by_index(k, v)
+            elif isinstance(v, (int, float)):
+                # categorical ids (if any) map through per-exam class list
+                labs = ids_to_labels(k, [v])
+                for lab in labs:
                     set_by_label(k, lab)
             else:
                 set_by_label(k, v)
@@ -572,36 +622,17 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
         for k, v in egd.items():
             if v is None:
                 continue
-            if isinstance(v, (int, float)):
-                for lab in ids_to_labels(k, [v]):
+            s = slot_by_name.get(k, None)
+            if s is None:
+                continue
+            if s.kind in ("ordinal_0_3", "range_0_9"):
+                set_by_index(k, v)
+            elif isinstance(v, (int, float)):
+                labs = ids_to_labels(k, [v])
+                for lab in labs:
                     set_by_label(k, lab)
             else:
                 set_by_label(k, v)
 
     return y
 
-def make_eos_targets(headB_labels, spec: StructSpec) -> torch.Tensor:
-    flat = _flatten_labels(_ensure_dict(headB_labels))
-    tgt = torch.zeros(len(spec.slots), dtype=torch.float32)
-    for i, s in enumerate(spec.slots):
-        v = flat.get(s.name, None)
-        present = 0
-        if v is None:
-            present = 0
-        elif s.kind == "multilabel":
-            if isinstance(v, str):
-                present = 1 if v.strip() else 0
-            elif isinstance(v, (list, tuple)):
-                present = 1 if len(v) > 0 else 0
-        elif s.kind in ("categorical",):
-            present = 1
-        elif s.kind in ("ordinal_0_3", "range_0_9"):
-            present = 1
-        elif s.kind == "float_min0":
-            try:
-                _ = float(v)
-                present = 1
-            except Exception:
-                present = 0
-        tgt[i] = float(present)
-    return tgt
