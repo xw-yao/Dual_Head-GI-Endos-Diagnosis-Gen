@@ -2,7 +2,7 @@
 
 from src.field_dict import classes_for_slot, ALLOWED_EXAM_TYPES
 
-def spec_dim_names(spec):
+def spec_dim_names(spec, exam_type: str | None = None):
         """
         Returns a list of length spec.total_dim, in exact packed-dim order.
         For slots where we can't reliably recover class labels, we emit stable
@@ -10,7 +10,11 @@ def spec_dim_names(spec):
         """
         names = []
 
-        def _union_classes(slot: str):
+        def _classes_for(slot: str):
+            # If spec is exam-scoped, use the scoped class list
+            if exam_type in ("EGD", "Colonoscopy"):
+                return list(classes_for_slot(slot, exam_type))
+            # Otherwise (unified spec), use union across exams
             u = set()
             for ex in ALLOWED_EXAM_TYPES:
                 u.update(classes_for_slot(slot, ex))
@@ -28,7 +32,7 @@ def spec_dim_names(spec):
             # Try to recover class names (works for segment/lesion_type/actions/categorical/multilabel slots)
             class_list = None
             try:
-                class_list = _union_classes(slot_name)
+                class_list = _classes_for(slot_name)
             except Exception:
                 class_list = None
 

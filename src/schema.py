@@ -4,6 +4,20 @@ from dataclasses import dataclass
 from typing import List, Dict, Optional
 from .field_dict import FIELD_DICT, ALLOWED_EXAM_TYPES, classes_for_slot
 
+ALLOWED_BY_EXAM = {
+    "bbps_right": {"Colonoscopy"},
+    "bbps_transverse": {"Colonoscopy"},
+    "bbps_left": {"Colonoscopy"},
+    "bbps_total": {"Colonoscopy"},
+    "withdrawal_time_min": {"Colonoscopy"},
+
+    "esophagitis_grade": {"EGD"},
+    "z_line": {"EGD"},
+    "hiatal_hernia": {"EGD"},
+    "gastric_gastritis": {"EGD"},
+    "duodenal_ulcer_phase": {"EGD"},
+}
+
 @dataclass
 class SlotSpec:
     name: str
@@ -40,32 +54,64 @@ def _spec_for_exam(exam: Optional[str]) -> StructSpec:
     Build the packed structural spec for a single exam type.
     If exam is None or "ALL", build a unified spec with unioned class sets per slot.
     """
+    REQUIRE_NONEMPTY_CLASSES = {
+        "segment",
+        "actions",
+        "lesion_type",
+        "orientation",
+        "size_bucket",
+        "count",
+    }
+
     slot_types: Dict[str, str] = FIELD_DICT["slot_types"]
     off = 0
     slots: List[SlotSpec] = []
-
+    
+    ex = exam.strip() if isinstance(exam, str) else exam
     for name, kind in slot_types.items():
-        # normalize kind naming
+        if ex in ("EGD", "Colonoscopy"):
+            allowed = ALLOWED_BY_EXAM.get(name, {"EGD", "Colonoscopy"})
+            if ex not in allowed:
+                continue
         kind_norm = kind.replace("-", "_").lower()
 
+        classes = None  # only used for classed slots
+
         if name == "segment":
-            classes = _get_classes("segment", exam)
+            classes = _get_classes("segment", ex)
             k = "multilabel"; C = len(classes)
+
         elif kind_norm in ("categorical",):
-            classes = _get_classes(name, exam)
+            classes = _get_classes(name, ex)
             k = "categorical"; C = len(classes)
+
         elif kind_norm in ("multi_label", "multilabel"):
-            classes = _get_classes(name, exam)
+            classes = _get_classes(name, ex)
             k = "multilabel"; C = len(classes)
+
         elif kind_norm == "ordinal_0_3":
-            k = "categorical"; C = 4
+            k = "ordinal_0_3"; C = 4
+
         elif kind_norm == "range_0_9":
-            k = "categorical"; C = 10
+            k = "range_0_9"; C = 10
+
         elif kind_norm == "float_min0":
-            # single regression logit; still allocate dim=1 in packed vector
             k = "float_min0"; C = 1
+
         else:
             raise ValueError(f"Unknown kind: {kind} for slot '{name}'")
+
+        # Only enforce for "classed" slots in scoped mode
+        if (
+            ex in ("EGD", "Colonoscopy")
+            and name in REQUIRE_NONEMPTY_CLASSES
+            and classes is not None
+            and len(classes) == 0
+        ):
+            raise RuntimeError(
+                f"[spec_build] empty classes for slot={name} exam={ex} kind={kind_norm}. "
+                f"Check FIELD_DICT / classes_for_slot."
+            )
 
         slots.append(SlotSpec(name=name, kind=k, num_classes=C, start_idx=off, end_idx=off + C))
         off += C

@@ -290,6 +290,30 @@ def norm_text(s: str) -> str:
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
+CORE_FAMILIES = ("segment:", "lesion_type:", "actions:")
+
+def _core_only(names: list[str]) -> list[str]:
+    return [n for n in (names or []) if isinstance(n, str) and n.startswith(CORE_FAMILIES)]
+
+def _topk_core_only(topk_list, k=5):
+    # topk_list is [(name, prob), ...]
+    out = []
+    for name, prob in (topk_list or []):
+        if isinstance(name, str) and name.startswith(CORE_FAMILIES):
+            out.append((name, prob))
+        if len(out) >= k:
+            break
+    return out
+
+def _pretty_json(x, max_len=1200):
+    try:
+        s = json.dumps(x, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        s = repr(x)
+    if len(s) > max_len:
+        s = s[:max_len] + "...(trunc)"
+    return s
+
 def main():
     args = parse_args()
 
@@ -484,6 +508,7 @@ def main():
         # ---- sanity: inspect raw EndoDataset input text ----
         if args.debug and is_main_process:
             ex0 = ds_for_checks[0]
+  
             ids_ds  = ex0["input_ids"]
             mask_ds = ex0["attention_mask"]
             L_ds    = int(ex0["input_len"])  # prompt length (incl. assistant marker in chat mode)
@@ -506,6 +531,23 @@ def main():
                 ok = any(s in prompt_txt.lower() for s in ["assistant", "<|assistant|>"])
                 if not ok:
                     log.warning("[sanity] chat prompt may not contain literal assistant marker; continuing.")
+
+            # NEW: raw headB_labels for ds row0 (same0 in DS space)
+            raw_hb0 = ex0.get("headB_labels", None)
+            raw_exam0 = ex0.get("exam_type", ex0.get("exam_types", None))
+            log.info(f"[sanity/ds_exam0] {raw_exam0}")
+            log.info(f"[sanity/ds_headb_labels_same0] { _pretty_json(raw_hb0) }")
+
+            # NEW: decode packed gold names from ds row0 labels_struct using SAME decoder as eval
+            try:
+                y0 = ex0.get("labels_struct", None)
+                if y0 is not None:
+                    headb_names_ds = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
+                    gold_ds0 = _decode_gold_names_from_packed(y0, spec, headb_names_ds)
+                    log.info(f"[sanity/ds_gold_B_names0(all)] {_core_only(gold_ds0) if True else gold_ds0}")
+                    log.info(f"[sanity/ds_gold_B_names0(core)] {_core_only(gold_ds0)}")
+            except Exception as e:
+                log.info(f"[sanity/ds_gold_B_names0] skipped: {type(e).__name__}: {e}")
 
         # # small subset of train rows for eval-on-train
         # if args.debug:
@@ -1395,9 +1437,14 @@ def main():
                 idxs = (v > 0.5).nonzero(as_tuple=False).view(-1).tolist()
                 for j in idxs:
                     names.append(headb_names[st + j])
-            elif s.kind == "categorical":
-                j = int(torch.argmax(v).item())
-                names.append(headb_names[st + j])
+            elif s.kind in ("categorical", "ordinal_0_3", "range_0_9"):
+                # IMPORTANT:
+                # If the gold slice is all-zeros (slot absent), argmax would return 0 and
+                # we'd incorrectly print the first class as "gold".
+                # Only decode when the slice actually contains a positive one-hot.
+                if (v > 0.5).any().item():
+                    j = int(torch.argmax(v).item())
+                    names.append(headb_names[st + j])
             elif s.kind == "float_min0":
                 pass
         return names
@@ -1525,8 +1572,8 @@ def main():
             device = torch.device(device)
 
         # 1) Build spec-ordered Head-B dim names (THIS matches labels_struct/struct_logits)
-        headb_names = spec_dim_names(spec)  # length == spec.total_dim
-        
+        headb_names = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
+
         if args.debug and is_main_process:
             cat_dims = sum(
                 (s.end_idx - s.start_idx) for s in spec.slots if s.kind == "categorical"
@@ -1756,10 +1803,22 @@ def main():
                                 return x[0]
                             return x
 
-                        ex_id0 = _get0(batch.get("ids", batch.get("id", None))) if isinstance(batch, dict) else None
                         ex_exam0 = _get0(batch.get("exam_types", batch.get("exam_type", None))) if isinstance(batch, dict) else None
 
+                        # ---- NEW: raw headB_labels (best effort) ----
+                        raw0 = None
+                        if isinstance(batch, dict):
+                            raw_list = batch.get("headB_labels", None)  # list[dict] from collate_fn
+                            if isinstance(raw_list, (list, tuple)) and len(raw_list) > 0:
+                                raw0 = raw_list[0]
+                        try:
+                            raw0 = _ensure_dict(raw0) if raw0 is not None else None
+                        except Exception:
+                            pass
+
                         gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
+                        gold0_core = _core_only(gold0)
+
                         topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
 
                         predB0 = _decode_pred_names_from_logits(
@@ -1767,16 +1826,19 @@ def main():
                             spec,
                             headb_names,
                             score_thresh=score_thresh,
-                            exam_type=ex_exam0,
+                            exam_type=ex_exam0,       # post-mask in eval (unified_spec)
                             FIELD_DICT=FIELD_DICT,
                         )
+                        predB0_core = _core_only(predB0)
 
-                        log.info(f"[eval/same0] ex_id0={ex_id0} exam0={ex_exam0} score_thresh={score_thresh}")
-                        log.info(f"[eval/same0] gold_B_names0={gold0}")
-                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={topk0.get('segment', [])}")
-                        log.info(f"[eval/same0] pred_topk0(lesion_type)={topk0.get('lesion_type', [])}")
-                        log.info(f"[eval/same0] pred_topk0(actions)={topk0.get('actions', [])}")
-                        log.info(f"[eval/same0] pred_thresh_B_names0(post-mask)={predB0[:60]}")
+                        log.info(f"[eval/same0] exam0={ex_exam0} score_thresh={score_thresh:.3f}")
+                        log.info(f"[eval/same0] raw_headb_labels0={_pretty_json(raw0)}")
+                        log.info(f"[eval/same0] gold_B_names0(core)={gold0_core}")
+                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={_topk_core_only(topk0.get('segment', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(lesion_type)={_topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(actions)={_topk_core_only(topk0.get('actions', []), k=5)}")
+                        log.info(f"[eval/same0] pred_thresh_B_names0(post-mask, core)={predB0_core[:60]}")
+
                     except Exception as e:
                         log.info(f"[eval/same0] B-side sanity skipped: {type(e).__name__}: {e}")
 
@@ -2224,7 +2286,35 @@ def main():
         global_step = 0
         did_shape_assert = False
         probe_batch_fixed = None
-        headb_names = spec_dim_names(spec)
+        headb_names = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
+        egd_only = set(FIELD_DICT["egd_specific"].keys())
+        colon_only = {
+            "bbps_right",
+            "bbps_transverse",
+            "bbps_left",
+            "bbps_total",
+            "withdrawal_time_min",
+        }
+
+        # slot-level check (authoritative)
+        has_egd_slots = any(s.name in egd_only for s in spec.slots)
+        has_colon_slots = any(s.name in colon_only for s in spec.slots)
+
+        log.info(
+            f"[spec_check] keys={list(specs.keys())} "
+            f"unified_flag={args.unified_spec} "
+            f"exam_type={args.exam_type}"
+        )
+
+        log.info(
+            f"[spec_check] has_egd_slots={has_egd_slots} "
+            f"has_colon_slots={has_colon_slots}"
+        )
+
+        log.info(
+            f"[spec_check] segment_head="
+            f"{[n for n in headb_names if n.startswith('segment:')][:12]}"
+        )
 
         for ep in range(1, args.epochs + 1):
             train_model.train()
@@ -2282,44 +2372,6 @@ def main():
                 #     log.info(f"[train/sanity/target0]\n{target_txt0}")
                 # # ----------------------------------------------------------------------
 
-                # ---- TRAIN Head-B sanity probe: raw vs packed segments (sample0, once) ----
-                if args.debug and not did_sanity_check:
-                    did_sanity_check = True
-                    try:
-                        # exam_type (python scalar)
-                        ex_exam0 = batch.get("exam_types", batch.get("exam_type", None))
-                        if torch.is_tensor(ex_exam0):
-                            ex_exam0 = ex_exam0.detach().cpu().tolist()
-                        if isinstance(ex_exam0, (list, tuple)):
-                            ex_exam0 = ex_exam0[0]
-
-                        # raw headB_labels (python dict)
-                        raw0 = batch.get("headB_labels", None)
-                        raw0 = raw0[0] if isinstance(raw0, (list, tuple)) else raw0
-                        seg_raw = None
-                        if isinstance(raw0, dict):
-                            seg_raw = raw0.get("segments", raw0.get("segment", None))
-
-                        # packed labels for sample0  [D]
-                        y0 = labels_struct[0].detach().float().cpu()
-
-                        # segment span (from current spec)
-                        seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
-                        seg_names = []
-                        if seg_slot is not None:
-                            st, ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
-                            on_idx = torch.where(y0[st:ed] > 0.5)[0].tolist()
-                            seg_names = [headb_names[st + j] for j in on_idx]
-
-                        # compact logging
-                        log.info(f"[train/same0] exam0={ex_exam0} raw_segments0={seg_raw}")
-                        log.info(f"[train/same0] packed_segments0(k={len(seg_names)})={seg_names[:50]}")
-                        if len(seg_names) > 50:
-                            log.info(f"[train/same0] packed_segments0(+more) ... total={len(seg_names)}")
-
-                    except Exception as e:
-                        log.info(f"[train/same0] skipped: {type(e).__name__}: {e}")
-
                 with torch.amp.autocast(
                     device_type="cuda" if torch.cuda.is_available() else "cpu",
                     dtype=autocast_dtype,
@@ -2336,7 +2388,7 @@ def main():
                         spec, W,
                         eos_keep_families={"segment","lesion_type","actions"},
                     )
-                    
+
                     # ---- non-finite loss guard (every batch) ----
                     if not torch.isfinite(loss):
                         log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
@@ -2345,6 +2397,54 @@ def main():
                         else:
                             optim.zero_grad(set_to_none=True)
                         continue
+                    
+                    # ---- TRAIN same0: unified Head-B debug (sample0, once) ----
+                    if args.debug and is_main_process and not did_sanity_check:
+                        did_sanity_check = True
+                        try:
+                            # exam_type scalar (best effort)
+                            ex_exam0 = batch.get("exam_types", batch.get("exam_type", None))
+                            if torch.is_tensor(ex_exam0):
+                                ex_exam0 = ex_exam0.detach().cpu().tolist()
+                            if isinstance(ex_exam0, (list, tuple)):
+                                ex_exam0 = ex_exam0[0]
+
+                            # raw headB_labels dict (best effort)
+                            raw0 = batch.get("headB_labels", None)
+                            raw0 = raw0[0] if isinstance(raw0, (list, tuple)) else raw0
+                            try:
+                                raw0 = _ensure_dict(raw0)
+                            except Exception:
+                                pass
+
+                            # gold decode from packed labels_struct using SAME decoder as eval
+                            gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
+                            gold0_core = _core_only(gold0)
+
+                            # topk (multilabel slots only) and threshold decode (PRE-MASK in train)
+                            topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
+                            predB0_pre = _decode_pred_names_from_logits(
+                                struct_logits[0],
+                                spec,
+                                headb_names,
+                                score_thresh=args.score_thresh,
+                                exam_type=None,           # IMPORTANT: pre-mask in train
+                                FIELD_DICT=None,
+                            )
+                            predB0_pre_core = _core_only(predB0_pre)
+
+                            log.info(f"[train/same0] exam0={ex_exam0} score_thresh={args.score_thresh}")
+                            log.info(f"[train/same0] raw_headb_labels0={_pretty_json(raw0)}")
+                            log.info(f"[train/same0] gold_B_names0(core)={gold0_core}")
+
+                            log.info(f"[train/same0] pred_topk0(segment)={_topk_core_only(topk0.get('segment', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(lesion_type)={_topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(actions)={_topk_core_only(topk0.get('actions', []), k=5)}")
+
+                            log.info(f"[train/same0] pred_thresh_B_names0(pre-mask, core)={predB0_pre_core[:60]}")
+
+                        except Exception as e:
+                            log.info(f"[train/same0] skipped: {type(e).__name__}: {e}")
 
                     # Optional visibility into LM targets
                     lm_valid = int((labels_text != PAD_IGNORE).sum().item())

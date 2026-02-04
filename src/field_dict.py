@@ -122,5 +122,9 @@ def classes_for_slot(slot_name: str, exam_type: str | None = None) -> list[str]:
         return FIELD_DICT["lesion_type"]["canon"]
     if slot_name == "actions":
         return FIELD_DICT["actions"]["canon"]
+    if slot_name in ("bbps_right", "bbps_transverse", "bbps_left"):
+        return ["0", "1", "2", "3"]
+    if slot_name == "bbps_total":
+        return [str(i) for i in range(10)]  # 0..9
     # ordinals/ranges/floats return empty; handled specially
     return []
