@@ -6,7 +6,7 @@ import inspect
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 from typing import Dict, Any, Optional, List
-from .schema import StructSpec
+from .schema import StructSpec, ALLOWED_BY_EXAM 
 from .field_dict import ALLOWED_EXAM_TYPES, classes_for_slot
 from utils.headB_name2idx import spec_dim_names
 from utils.schema_utils import labels_eos_from_struct
@@ -77,7 +77,17 @@ def _pick_eos_id_for_model(tok, *, chat_mode: bool) -> int | None:
         eos = eos[0]
     return int(eos) if isinstance(eos, int) and eos >= 0 else None
 
-# --- NEW: robustly strip leaked DIAG/ADV from 镜下所见 ----------------
+def _needs_unified_names(spec: StructSpec, exam_type: str) -> bool:
+    # if the spec includes slots that are not valid for this exam, it's a union spec
+    if exam_type not in ("EGD", "Colonoscopy"):
+        return True
+    for s in spec.slots:
+        allowed = ALLOWED_BY_EXAM.get(s.name, {"EGD", "Colonoscopy"})
+        if exam_type not in allowed:
+            return True
+    return False
+
+# --- robustly strip leaked DIAG/ADV from 镜下所见 ----------------
 _LEAK_HEAD_PAT = re.compile(
     r"(?:<DIAG>|<ADV>|【诊断】|诊断[:：]|【建议】|建议[:：])",
     re.S,
@@ -478,11 +488,22 @@ def pack_struct_labels(headB_labels, spec: StructSpec, exam_type: str) -> torch.
 
     d = _ensure_dict(headB_labels)
 
-    # --- cache union-dim names -> index map on the spec object ---
-    if not hasattr(spec, "_name_to_idx"):
-        names = spec_dim_names(spec, exam_type) # must be EXACT length spec.total_dim in packed order
-        spec._name_to_idx = {n: i for i, n in enumerate(names)}
-    name_to_idx = spec._name_to_idx
+    # --- cache dim-names -> index map on the spec object (keyed by naming mode) ---
+    exam_for_names = "ALL" if _needs_unified_names(spec, exam_type) else exam_type
+
+    if not hasattr(spec, "_name_to_idx_by_exam"):
+        spec._name_to_idx_by_exam = {}
+
+    if exam_for_names not in spec._name_to_idx_by_exam:
+        names = spec_dim_names(spec, exam_for_names)  # MUST match spec.total_dim ordering
+        if len(names) != spec.total_dim:
+            raise ValueError(
+                f"spec_dim_names(len={len(names)}) != spec.total_dim({spec.total_dim}) "
+                f"for exam_for_names={exam_for_names}"
+            )
+        spec._name_to_idx_by_exam[exam_for_names] = {n: i for i, n in enumerate(names)}
+
+    name_to_idx = spec._name_to_idx_by_exam[exam_for_names]
 
     # Cache slot lookup for packing ordinal/range by index
     if not hasattr(spec, "_slot_by_name"):

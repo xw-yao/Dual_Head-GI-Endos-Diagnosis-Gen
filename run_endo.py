@@ -25,7 +25,7 @@ from peft import PeftModel, PeftConfig, LoraConfig, get_peft_model
 
 # local imports (your package)
 from src.schema import build_struct_spec
-from src.datamod import EndoDataset, PAD_IGNORE, _apply_chat, _to_ids
+from src.datamod import EndoDataset, PAD_IGNORE, _apply_chat, _to_ids, _needs_unified_names
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
 from src.losses import total_loss, LossWeights
@@ -292,10 +292,10 @@ def norm_text(s: str) -> str:
 
 CORE_FAMILIES = ("segment:", "lesion_type:", "actions:")
 
-def _core_only(names: list[str]) -> list[str]:
+def core_only(names: list[str]) -> list[str]:
     return [n for n in (names or []) if isinstance(n, str) and n.startswith(CORE_FAMILIES)]
 
-def _topk_core_only(topk_list, k=5):
+def topk_core_only(topk_list, k=5):
     # topk_list is [(name, prob), ...]
     out = []
     for name, prob in (topk_list or []):
@@ -305,7 +305,7 @@ def _topk_core_only(topk_list, k=5):
             break
     return out
 
-def _pretty_json(x, max_len=1200):
+def pretty_json(x, max_len=1200):
     try:
         s = json.dumps(x, ensure_ascii=False, sort_keys=True)
     except Exception:
@@ -313,6 +313,9 @@ def _pretty_json(x, max_len=1200):
     if len(s) > max_len:
         s = s[:max_len] + "...(trunc)"
     return s
+
+def exam_for_names(spec, ex_exam):
+    return "ALL" if _needs_unified_names(spec, ex_exam) else ex_exam
 
 def main():
     args = parse_args()
@@ -450,10 +453,16 @@ def main():
         if args.exam_type == "both":
             raise ValueError("Training both exam types requires --unified_spec (or implement exam-type bucketing).")
         spec = specs[args.exam_type]
+    
+    # ---- IMPORTANT: clear any stale per-spec caches ----
+    for attr in ("_name_to_idx", "_name_to_idx_by_exam", "_slot_by_name"):
+        if hasattr(spec, attr):
+            delattr(spec, attr)
 
-    # ---- debug print for spec sanity ----
-    log.info(f"[spec] kind={'ALL' if args.unified_spec else args.exam_type}  "
-        f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
+    # ---- spec sanity ----
+    if args.debug:
+        log.info(f"[spec] kind={'ALL' if args.unified_spec else args.exam_type}  "
+            f"total_dim={spec.total_dim}  segment_span={spec.span('segment').start}:{spec.span('segment').stop}")
         
     # -------- Datasets & Dataloaders --------
     # -------- Train + Eval Datasets & Loaders --------
@@ -536,7 +545,7 @@ def main():
             raw_hb0 = ex0.get("headB_labels", None)
             raw_exam0 = ex0.get("exam_type", ex0.get("exam_types", None))
             log.info(f"[sanity/ds_exam0] {raw_exam0}")
-            log.info(f"[sanity/ds_headb_labels_same0] { _pretty_json(raw_hb0) }")
+            log.info(f"[sanity/ds_headb_labels_same0] {pretty_json(raw_hb0) }")
 
             # NEW: decode packed gold names from ds row0 labels_struct using SAME decoder as eval
             try:
@@ -544,8 +553,8 @@ def main():
                 if y0 is not None:
                     headb_names_ds = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
                     gold_ds0 = _decode_gold_names_from_packed(y0, spec, headb_names_ds)
-                    log.info(f"[sanity/ds_gold_B_names0(all)] {_core_only(gold_ds0) if True else gold_ds0}")
-                    log.info(f"[sanity/ds_gold_B_names0(core)] {_core_only(gold_ds0)}")
+                    log.info(f"[sanity/ds_gold_B_names0(all)] {core_only(gold_ds0) if True else gold_ds0}")
+                    log.info(f"[sanity/ds_gold_B_names0(core)] {core_only(gold_ds0)}")
             except Exception as e:
                 log.info(f"[sanity/ds_gold_B_names0] skipped: {type(e).__name__}: {e}")
 
@@ -1817,7 +1826,7 @@ def main():
                             pass
 
                         gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
-                        gold0_core = _core_only(gold0)
+                        gold0_core = core_only(gold0)
 
                         topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
 
@@ -1829,14 +1838,14 @@ def main():
                             exam_type=ex_exam0,       # post-mask in eval (unified_spec)
                             FIELD_DICT=FIELD_DICT,
                         )
-                        predB0_core = _core_only(predB0)
+                        predB0_core = core_only(predB0)
 
-                        log.info(f"[eval/same0] exam0={ex_exam0} score_thresh={score_thresh:.3f}")
-                        log.info(f"[eval/same0] raw_headb_labels0={_pretty_json(raw0)}")
+                        log.info(f"[eval/same0] exam0={ex_exam0} exam_for_names={exam_for_names(spec, ex_exam0)} score_thresh={score_thresh:.3f}")
+                        log.info(f"[eval/same0] raw_headb_labels0={pretty_json(raw0)}")
                         log.info(f"[eval/same0] gold_B_names0(core)={gold0_core}")
-                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={_topk_core_only(topk0.get('segment', []), k=5)}")
-                        log.info(f"[eval/same0] pred_topk0(lesion_type)={_topk_core_only(topk0.get('lesion_type', []), k=5)}")
-                        log.info(f"[eval/same0] pred_topk0(actions)={_topk_core_only(topk0.get('actions', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={topk_core_only(topk0.get('segment', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(lesion_type)={topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(actions)={topk_core_only(topk0.get('actions', []), k=5)}")
                         log.info(f"[eval/same0] pred_thresh_B_names0(post-mask, core)={predB0_core[:60]}")
 
                     except Exception as e:
@@ -2295,26 +2304,33 @@ def main():
             "bbps_total",
             "withdrawal_time_min",
         }
+        
+        # slot-level check
+        if args.debug:
+            has_egd_slots = any(s.name in egd_only for s in spec.slots)
+            has_colon_slots = any(s.name in colon_only for s in spec.slots)
 
-        # slot-level check (authoritative)
-        has_egd_slots = any(s.name in egd_only for s in spec.slots)
-        has_colon_slots = any(s.name in colon_only for s in spec.slots)
+            log.info(
+                f"[spec_check] keys={list(specs.keys())} "
+                f"unified_flag={args.unified_spec} "
+                f"exam_type={args.exam_type}"
+            )
 
-        log.info(
-            f"[spec_check] keys={list(specs.keys())} "
-            f"unified_flag={args.unified_spec} "
-            f"exam_type={args.exam_type}"
-        )
+            log.info(
+                f"[spec_check] has_egd_slots={has_egd_slots} "
+                f"has_colon_slots={has_colon_slots}"
+            )
 
-        log.info(
-            f"[spec_check] has_egd_slots={has_egd_slots} "
-            f"has_colon_slots={has_colon_slots}"
-        )
-
-        log.info(
-            f"[spec_check] segment_head="
-            f"{[n for n in headb_names if n.startswith('segment:')][:12]}"
-        )
+            seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
+            if seg_slot is not None:
+                st, ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+                seg_all = headb_names[st:ed]
+                head = seg_all[:12]
+                tail = seg_all[-12:] if len(seg_all) > 12 else []
+                log.info(
+                    f"[spec_check] segment_span={st}:{ed} segment_dim={len(seg_all)} "
+                    f"head={head} tail={tail}"
+                )
 
         for ep in range(1, args.epochs + 1):
             train_model.train()
@@ -2419,7 +2435,7 @@ def main():
 
                             # gold decode from packed labels_struct using SAME decoder as eval
                             gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
-                            gold0_core = _core_only(gold0)
+                            gold0_core = core_only(gold0)
 
                             # topk (multilabel slots only) and threshold decode (PRE-MASK in train)
                             topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
@@ -2431,15 +2447,15 @@ def main():
                                 exam_type=None,           # IMPORTANT: pre-mask in train
                                 FIELD_DICT=None,
                             )
-                            predB0_pre_core = _core_only(predB0_pre)
+                            predB0_pre_core = core_only(predB0_pre)
 
-                            log.info(f"[train/same0] exam0={ex_exam0} score_thresh={args.score_thresh}")
-                            log.info(f"[train/same0] raw_headb_labels0={_pretty_json(raw0)}")
+                            log.info(f"[train/same0] exam0={ex_exam0} exam_for_names={exam_for_names(spec, ex_exam0)} score_thresh={args.score_thresh}")
+                            log.info(f"[train/same0] raw_headb_labels0={pretty_json(raw0)}")
                             log.info(f"[train/same0] gold_B_names0(core)={gold0_core}")
 
-                            log.info(f"[train/same0] pred_topk0(segment)={_topk_core_only(topk0.get('segment', []), k=5)}")
-                            log.info(f"[train/same0] pred_topk0(lesion_type)={_topk_core_only(topk0.get('lesion_type', []), k=5)}")
-                            log.info(f"[train/same0] pred_topk0(actions)={_topk_core_only(topk0.get('actions', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(segment)={topk_core_only(topk0.get('segment', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(lesion_type)={topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(actions)={topk_core_only(topk0.get('actions', []), k=5)}")
 
                             log.info(f"[train/same0] pred_thresh_B_names0(pre-mask, core)={predB0_pre_core[:60]}")
 
