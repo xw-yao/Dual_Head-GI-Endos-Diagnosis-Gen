@@ -199,68 +199,81 @@ def struct_loss(
             # default: full BCE
             bce = bce_pc.mean(dim=-1)  # [B]
 
-            # ===========================
-            # Slot-local HNM (ACTIONS only)
-            # ===========================
+            # Slot-local HNM + FP pressure (ACTIONS only)
             if s.name == "actions":
-                hard_k = getattr(struct_loss, "_hnm_actions_k", 0)          # A/B knob
-                warmup_steps = getattr(struct_loss, "_hnm_warmup_steps", 0) # for short overfit runs, keep 0 or 5
-                hnm_lambda = getattr(struct_loss, "_hnm_lambda", 2.0)       # IMPORTANT: makes it bite
+                hard_k = getattr(struct_loss, "_hnm_actions_k", 0)
+                warmup_steps = getattr(struct_loss, "_hnm_warmup_steps", 0)
+                hnm_lambda = getattr(struct_loss, "_hnm_lambda", 2.0)
                 step = getattr(struct_loss, "_global_step", 10**9)
 
                 if hard_k and step >= warmup_steps:
                     with torch.no_grad():
-                        # masks
-                        pos_mask = (lbl_span >= 0.5)    # [B, C]
-                        neg_mask = ~pos_mask            # [B, C]
+                        pos_mask = (lbl_span >= 0.5)
+                        neg_mask = ~pos_mask
 
-                        # hard scores: use sigmoid prob (works fine)
-                        p = torch.sigmoid(log_span)     # [B, C]
-                        neg_scores = p.masked_fill(~neg_mask, float("-inf"))  # [B, C]
+                        p = torch.sigmoid(log_span)
+                        neg_scores = p.masked_fill(~neg_mask, float("-inf"))
 
-                        num_neg = neg_mask.sum(dim=1)   # [B]
-                        # pick a single k used for topk; later we mask per-row validity
+                        num_neg = neg_mask.sum(dim=1)
                         max_k = int(min(int(hard_k), int(num_neg.max().item()))) if num_neg.numel() else 0
 
-                        keep = pos_mask.clone()         # keep all positives
-
+                        keep = pos_mask.clone()
                         if max_k > 0:
-                            _, idx = torch.topk(neg_scores, k=max_k, dim=1)  # [B, max_k]
-
-                            # valid_k per row (if a row has fewer than max_k negatives)
-                            ar = torch.arange(max_k, device=log_span.device).unsqueeze(0)  # [1, max_k]
-                            valid_k = ar < num_neg.unsqueeze(1)                            # [B, max_k]
+                            _, idx = torch.topk(neg_scores, k=max_k, dim=1)
+                            ar = torch.arange(max_k, device=log_span.device).unsqueeze(0)
+                            valid_k = ar < num_neg.unsqueeze(1)
 
                             keep_neg_valid = torch.zeros_like(keep)
                             keep_neg_valid.scatter_(1, idx, valid_k)
                             keep = keep | keep_neg_valid
 
-                        # one-time debug
                         if not hasattr(struct_loss, "_hnm_logged"):
                             kept = keep.float().sum(dim=1).mean().item()
                             posn = pos_mask.float().sum(dim=1).mean().item()
                             print(f"[train/hnm] actions k={hard_k} max_k={max_k} kept/eg={kept:.2f} pos/eg={posn:.2f} step={step} lambda={hnm_lambda}")
                             struct_loss._hnm_logged = True
 
-                    # --- stronger reduction: separate pos/neg ---
                     pos_mask_f = pos_mask.float()
                     neg_keep_f = (keep & (~pos_mask)).float()
 
-                    # pos loss (mean over positives per example)
-                    pos_denom = pos_mask_f.sum(dim=1).clamp_min(1.0)          # [B]
-                    L_pos = (bce_pc * pos_mask_f).sum(dim=1) / pos_denom      # [B]
+                    pos_denom = pos_mask_f.sum(dim=1).clamp_min(1.0)
+                    L_pos = (bce_pc * pos_mask_f).sum(dim=1) / pos_denom
 
-                    # hard-neg loss (mean over selected negatives per example), upweighted
-                    neg_denom = neg_keep_f.sum(dim=1).clamp_min(1.0)          # [B]
-                    L_neg = (bce_pc * neg_keep_f).sum(dim=1) / neg_denom      # [B]
+                    neg_denom = neg_keep_f.sum(dim=1).clamp_min(1.0)
+                    L_neg = (bce_pc * neg_keep_f).sum(dim=1) / neg_denom
 
-                    # combine (lambda makes HNM “bite”)
-                    bce = L_pos + (hnm_lambda * L_neg)                         # [B]
+                    bce = L_pos + (hnm_lambda * L_neg)
 
-            # --- sparsity prior (keep yours) ---
-            lam_sparse = 1e-3
-            sparse = torch.sigmoid(log_span).mean(dim=-1)  # [B]
-            bce = bce + lam_sparse * sparse
+                # --- actions-only FP pressure (negative-only sparsity) ---
+                lam_sparse_actions = getattr(struct_loss, "_lam_sparse_actions", 0.0)
+                if lam_sparse_actions and lam_sparse_actions > 0:
+                    p = torch.sigmoid(log_span)                  # [B, C]
+                    neg = (lbl_span < 0.5).float()               # [B, C]
+                    # per-example mean prob on negative dims
+                    neg_denom = neg.sum(dim=1).clamp_min(1.0)    # [B]
+                    sparse_actions = (p * neg).sum(dim=1) / neg_denom   # [B]
+                    bce = bce + lam_sparse_actions * sparse_actions      # [B]
+
+                    # ---- debug print (once) ----
+                    if not hasattr(struct_loss, "_actions_sparse_printed"):
+                        add = (lam_sparse_actions * sparse_actions).mean().detach().item()
+                        print(
+                            f"[train/actions_sparse] "
+                            f"lam={lam_sparse_actions} "
+                            f"sparse_mean={float(sparse_actions.detach().mean()):.6f} "
+                            f"add_mean={add:.6f}"
+                        )
+                        struct_loss._actions_sparse_printed = True
+
+            # --- global sparsity prior (skip actions to avoid double-regularizing) ---
+            if s.name != "actions":
+                lam_sparse = 1e-3
+                sparse = torch.sigmoid(log_span).mean(dim=-1)  # [B]
+                bce = bce + lam_sparse * sparse
+
+            if s.name == "actions" and not hasattr(struct_loss, "_actions_mask_rows_printed"):
+                print(f"[train/actions_mask_rows] mask={mask.detach().cpu().tolist()}")
+                struct_loss._actions_mask_rows_printed = True
 
             if mask.sum() > 0:
                 losses.append((bce * mask).sum() / (mask.sum() + 1e-8))

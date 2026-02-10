@@ -33,6 +33,7 @@ from src.field_dict import FIELD_DICT
 from src.metrics import (
     rouge_l_char_corpus, chrf_corpus, bertscore_f1_corpus,
     text_score, struct_f1s, struct_score, consistency_f1, endo_score,
+    eval_actions_fp_metrics,
     _safe_sigmoid_np, _decode_struct_binary_from_logits
 )
 from utils.schema_utils import make_eos_family_mask
@@ -111,9 +112,9 @@ def parse_args():
 
     # metrices
     metric_group = ap.add_argument_group("EndoScore / metric weights")
-    metric_group.add_argument("--metric_wA", type=float, default=0.5,)
+    metric_group.add_argument("--metric_wA", type=float, default=0.6,)
     metric_group.add_argument("--metric_wB", type=float, default=0.3,)
-    metric_group.add_argument("--metric_wAB", type=float, default=0.2,)
+    metric_group.add_argument("--metric_wAB", type=float, default=0.1,)
 
     ap.add_argument(
         "--score_thresh",
@@ -1624,6 +1625,10 @@ def main():
         headb_names = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
         headb_names_all = spec_dim_names(spec, "ALL") if args.unified_spec else None
 
+        # ---- debug: which training step is this eval from? (prints once per eval call) ----
+        if args.debug and is_main_process:
+            log.info(f"[eval] global_step={global_step}")
+
         if args.debug and is_main_process:
             cat_dims = sum(
                 (s.end_idx - s.start_idx) for s in spec.slots if s.kind == "categorical"
@@ -2120,6 +2125,86 @@ def main():
                     f"cat_mode=gate cat_conf_thresh=0.5 "
                     f"f1_macro={s['f1_macro']:.4f} f1_micro={s['f1_micro']:.4f}"
                 )
+            
+            # ---- debug-only: actions FP pressure metrics ----
+            if args.debug and is_main_process:
+                try:
+                    # Log schema info once (avoids spam)
+                    if not hasattr(evaluate, "_actions_dbg_logged"):
+                        try:
+                            log.info(f"[dbg/spec] slots={[ss.name for ss in spec.slots]}")
+                            log.info(f"[dbg/spec] actions_span={spec.span('actions')}")
+                        except Exception:
+                            pass
+                        evaluate._actions_dbg_logged = True
+
+                    # Guard: empty arrays
+                    if y_true.size == 0 or y_pred.size == 0:
+                        log.info("[eval/actions_fp] skipped (empty y_true/y_pred)")
+                    else:
+                        y_true_t = torch.from_numpy(y_true).to(device)
+                        y_pred_t = torch.from_numpy(y_pred).to(device)
+
+                        # 1) actions-only FP metrics (thresholded)
+                        actm = eval_actions_fp_metrics(
+                            y_true_struct=y_true_t,
+                            y_pred_logits=y_pred_t,
+                            spec=spec,
+                            score_thresh=score_thresh,
+                        )
+
+                        # 2) mean sigmoid prob on actions negatives/positives (continuous)
+                        sl = spec.span("actions")
+                        logits_a = y_pred_t[:, sl]
+                        labels_a = y_true_t[:, sl]
+
+                        sig_a = torch.sigmoid(logits_a)
+
+                        neg = (labels_a < 0.5)
+                        if neg.any():
+                            mean_neg_prob = sig_a[neg].mean().item()
+                            log.info(f"[eval/actions_prob] mean_sigmoid_neg={mean_neg_prob:.4f}")
+                        else:
+                            log.info("[eval/actions_prob] mean_sigmoid_neg=NA(no_neg)")
+
+                        pos = (labels_a >= 0.5)
+                        if pos.any():
+                            mean_pos_prob = sig_a[pos].mean().item()
+                            log.info(f"[eval/actions_prob] mean_sigmoid_pos={mean_pos_prob:.4f}")
+                        else:
+                            log.info("[eval/actions_prob] mean_sigmoid_pos=NA(no_pos)")
+
+                        if actm:
+                            log.info(
+                                "[eval/actions_fp] "
+                                f"num_pred={actm.get('actions/num_pred', 0.0):.3f} "
+                                f"tp={int(actm.get('actions/tp', 0))} "
+                                f"fp={int(actm.get('actions/fp', 0))} "
+                                f"fn={int(actm.get('actions/fn', 0))} "
+                                f"prec={actm.get('actions/precision', 0.0):.4f} "
+                                f"rec={actm.get('actions/recall', 0.0):.4f}"
+                            )
+                        else:
+                            log.info("[eval/actions_fp] skipped (no actions slot found)")
+
+                        # 3) Top FP action names (counts per dim)
+                        try:
+                            pred_a = (sig_a >= score_thresh)
+                            fp_a = pred_a & (labels_a < 0.5)  # [N, A] bool
+
+                            st, ed = int(sl.start), int(sl.stop)
+                            action_names = headb_names[st:ed]  # e.g. "actions:止血"
+
+                            fp_counts = fp_a.sum(dim=0).detach().cpu().tolist()
+                            top = sorted(range(len(fp_counts)), key=lambda i: fp_counts[i], reverse=True)[:10]
+                            top_str = [(action_names[i], int(fp_counts[i])) for i in top if fp_counts[i] > 0]
+
+                            log.info(f"[eval/actions_fp_top] {top_str}")
+                        except Exception as e:
+                            log.info(f"[eval/actions_fp_top] error: {type(e).__name__}: {e}")
+
+                except Exception as e:
+                    log.info(f"[eval/actions_fp] error: {type(e).__name__}: {e}")
 
             B_struct = struct_score(s["f1_macro"], s["f1_micro"], alpha=0.7)
         else:
@@ -2352,7 +2437,8 @@ def main():
         struct_loss._hnm_actions_k = 6        
         struct_loss._hnm_warmup_steps = 20     
         struct_loss._hnm_lambda = 2.0
-        
+        struct_loss._lam_sparse_actions = 0.5
+
         # slot-level check
         if args.debug:
             has_egd_slots = any(s.name in egd_only for s in spec.slots)
@@ -2614,6 +2700,17 @@ def main():
                             scaler.update()
                         else:
                             optim.step()
+                        
+                        # ---- debug: compare weight AFTER the first optimizer step ----
+                        if args.debug and is_main_process and hasattr(model, "_w_ref_name") and not hasattr(model, "_w_changed_printed"):
+                            m_for_w = train_model.module if use_deepspeed else model
+                            for n, p in m_for_w.named_parameters():
+                                if n == model._w_ref_name:
+                                    cur = p.data.detach().float().view(-1)[:50].cpu()
+                                    diff = (cur - model._w_ref).abs().mean().item()
+                                    log.info(f"[train/w_change] param={n} mean_abs_diff={diff:.8f}")
+                                    model._w_changed_printed = True
+                                    break
 
                         # Non-DeepSpeed path: always zero grads here
                         optim.zero_grad(set_to_none=True)

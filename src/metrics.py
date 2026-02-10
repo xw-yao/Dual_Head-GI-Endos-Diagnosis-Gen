@@ -125,6 +125,45 @@ def _p_r_f1(tp: int, fp: int, fn: int) -> Tuple[float,float,float]:
     f1 = 2 * p * r / (p + r + 1e-12)
     return float(p), float(r), float(f1)
 
+def eval_actions_fp_metrics(*, y_true_struct, y_pred_logits, spec, score_thresh: float) -> dict:
+    """
+    Actions-only FP pressure metrics.
+    """
+    import torch
+    device = y_pred_logits.device
+
+    # ---- locate actions span ----
+    try:
+        if hasattr(spec, "span"):
+            sl = spec.span("actions")   # slice(start, end)
+        else:
+            return {}
+    except Exception:
+        return {}
+
+    logits_a = y_pred_logits[:, sl]          # [N, A]
+    true_a   = y_true_struct[:, sl]          # [N, A]
+    true_a   = (true_a > 0)
+
+    pred_a = (torch.sigmoid(logits_a) >= float(score_thresh))
+
+    tp = (pred_a & true_a).sum().item()
+    fp = (pred_a & (~true_a)).sum().item()
+    fn = ((~pred_a) & true_a).sum().item()
+
+    num_pred = pred_a.sum(dim=1).float().mean().item()
+
+    precision = tp / (tp + fp + 1e-9)
+    recall    = tp / (tp + fn + 1e-9)
+
+    return {
+        "actions/num_pred": float(num_pred),
+        "actions/tp": float(tp),
+        "actions/fp": float(fp),
+        "actions/fn": float(fn),
+        "actions/precision": float(precision),
+        "actions/recall": float(recall),
+    }
 
 # ------------------------------
 # Head-A: text metrics
@@ -182,7 +221,6 @@ def text_score(bert_f1: float, rougeL: float, chrf: float, w=(0.5, 0.3, 0.2)) ->
     if s <= 0: s = 1.0
     w_bert, w_rouge, w_chrf = w_bert/s, w_rouge/s, w_chrf/s
     return float(w_bert*bert_f1 + w_rouge*rougeL + w_chrf*chrf)
-
 
 # ------------------------------
 # Head-B: structure metrics
