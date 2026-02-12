@@ -28,12 +28,11 @@ from src.schema import build_struct_spec
 from src.datamod import EndoDataset, PAD_IGNORE, _apply_chat, _to_ids, _needs_unified_names
 from src.dataloader import collate_fn
 from src.model import DualHeadLM
-from src.losses import total_loss, struct_loss, LossWeights, compute_pos_weight_by_slot_from_loader
+from src.losses import total_loss, LossWeights
 from src.field_dict import FIELD_DICT
 from src.metrics import (
     rouge_l_char_corpus, chrf_corpus, bertscore_f1_corpus,
     text_score, struct_f1s, struct_score, consistency_f1, endo_score,
-    eval_actions_fp_metrics,
     _safe_sigmoid_np, _decode_struct_binary_from_logits
 )
 from utils.schema_utils import make_eos_family_mask
@@ -108,13 +107,13 @@ def parse_args():
     # losses
     ap.add_argument("--w_text", type=float, default=1.0)
     ap.add_argument("--w_struct", type=float, default=0.5)
-    ap.add_argument("--w_eos", type=float, default=0.3)
+    ap.add_argument("--w_eos", type=float, default=0.0)
 
     # metrices
     metric_group = ap.add_argument_group("EndoScore / metric weights")
-    metric_group.add_argument("--metric_wA", type=float, default=0.6,)
+    metric_group.add_argument("--metric_wA", type=float, default=0.5,)
     metric_group.add_argument("--metric_wB", type=float, default=0.3,)
-    metric_group.add_argument("--metric_wAB", type=float, default=0.1,)
+    metric_group.add_argument("--metric_wAB", type=float, default=0.2,)
 
     ap.add_argument(
         "--score_thresh",
@@ -318,55 +317,6 @@ def pretty_json(x, max_len=1200):
 def exam_for_names(spec, ex_exam):
     return "ALL" if _needs_unified_names(spec, ex_exam) else ex_exam
 
-def unified_spec_mask_logits(
-    struct_logits: torch.Tensor,   # [B, D]
-    exam_list,                     # list[str] length B (or tensor)
-    *,
-    headb_names_all: list[str],
-    FIELD_DICT,
-    neg_inf: float = -1e9,
-):
-    # --- normalize exam_list to python list[str] ---
-    if torch.is_tensor(exam_list):
-        exam_list = exam_list.detach().cpu().tolist()
-    elif isinstance(exam_list, str):
-        exam_list = [exam_list]
-    elif not isinstance(exam_list, (list, tuple)):
-        exam_list = list(exam_list)
-
-    # --- precompute segment indices/labels ---
-    seg_idx, seg_lab = [], []
-    for j, name in enumerate(headb_names_all):
-        if name.startswith("segment:"):
-            seg_idx.append(j)
-            seg_lab.append(name.split(":", 1)[1])
-
-    if not seg_idx:
-        return struct_logits
-
-    seg_egd = set(FIELD_DICT["segments"]["EGD"])
-    seg_col = set(FIELD_DICT["segments"]["Colonoscopy"])
-
-    out = struct_logits.clone()
-    device = out.device
-    seg_idx_t = torch.tensor(seg_idx, device=device, dtype=torch.long)
-
-    for i, ex in enumerate(exam_list):
-        ex0 = str(ex).strip().lower()
-        if "colon" in ex0:
-            allow = seg_col
-        elif ("egd" in ex0) or ("gast" in ex0) or ("upper" in ex0):
-            allow = seg_egd
-        else:
-            continue  # unknown -> don't mask
-
-        disallow = torch.tensor([lab not in allow for lab in seg_lab], device=device, dtype=torch.bool)
-        if disallow.any():
-            bad_idx = seg_idx_t[disallow]
-            out[i, bad_idx] = neg_inf
-
-    return out
-
 def main():
     args = parse_args()
 
@@ -563,27 +513,6 @@ def main():
             collate_fn=collate_fn,
         )
         ds_for_checks = ds_train
-
-        # ---- compute frozen pos_weight once from train set ----
-        pos_weight_by_slot = None
-        if args.mode == "train" and getattr(args, "use_pos_weight", True):
-
-            pos_weight_by_slot = compute_pos_weight_by_slot_from_loader(
-                dl_train,
-                spec=spec,
-                slots=("actions", "lesion_type"),
-                clamp=(1.0, 20.0),
-                device="cpu",
-                max_batches=None,  # full scan
-            )
-
-            if rank == 0:
-                for k, w in pos_weight_by_slot.items():
-                    log.info(
-                        f"[train/pos_weight_frozen] slot={k} "
-                        f"min={w.min().item():.3f} max={w.max().item():.3f} "
-                        f"mean={w.mean().item():.3f} C={w.numel()}"
-                    )
         
         # ---- sanity: inspect raw EndoDataset input text ----
         if args.debug and is_main_process:
@@ -1561,18 +1490,20 @@ def main():
         spec,
         headb_names: list,
         score_thresh: float,
-        exam_type: str = None,   # kept for backward-compat; unused
-        FIELD_DICT=None,         # kept for backward-compat; unused
+        exam_type: str = None,
+        FIELD_DICT=None,
     ):
         """
-        Decode predicted names from logits (single sample):
+        Decode predicted names for sample0 from logits:
         - multilabel: sigmoid >= score_thresh
         - categorical: argmax
+        Then apply unified-spec exam-type masking to segment dims (if enabled and FIELD_DICT provided).
         Returns list[str] of names in headb_names space.
         """
         x = logits_1d.detach().cpu()
         ybin = torch.zeros((spec.total_dim,), dtype=torch.bool)
 
+        # 1) decode by slot
         for s in spec.slots:
             st, ed = int(s.start_idx), int(s.end_idx)
             if s.kind == "multilabel":
@@ -1581,7 +1512,35 @@ def main():
             elif s.kind == "categorical":
                 j = int(torch.argmax(x[st:ed]).item())
                 ybin[st + j] = True
+            else:
+                pass
 
+        # 2) unified-spec exam-type masking for segment dims (same logic as your eval)
+        if exam_type is not None and FIELD_DICT is not None:
+            seg_slot = next((ss for ss in spec.slots if ss.name == "segment"), None)
+            if seg_slot is not None:
+                seg_st, seg_ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+
+                seg_egd = set(FIELD_DICT["segments"]["EGD"])
+                seg_col = set(FIELD_DICT["segments"]["Colonoscopy"])
+
+                # build label list from headb_names
+                seg_labels = []
+                for j in range(seg_st, seg_ed):
+                    n = headb_names[j]
+                    _, lab = (n.split(":", 1) + [""])[:2]
+                    seg_labels.append(lab)
+
+                egd_mask = torch.tensor([lab in seg_egd for lab in seg_labels], dtype=torch.bool)
+                col_mask = torch.tensor([lab in seg_col for lab in seg_labels], dtype=torch.bool)
+
+                ex_norm = str(exam_type).strip().lower()
+                if "colon" in ex_norm:
+                    ybin[seg_st:seg_ed] &= col_mask
+                elif ex_norm == "egd" or "gast" in ex_norm or "upper" in ex_norm:
+                    ybin[seg_st:seg_ed] &= egd_mask
+
+        # 3) names
         idxs = torch.where(ybin)[0].tolist()
         return [headb_names[i] for i in idxs]
 
@@ -1623,11 +1582,6 @@ def main():
 
         # 1) Build spec-ordered Head-B dim names (THIS matches labels_struct/struct_logits)
         headb_names = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
-        headb_names_all = spec_dim_names(spec, "ALL") if args.unified_spec else None
-
-        # ---- debug: which training step is this eval from? (prints once per eval call) ----
-        if args.debug and is_main_process:
-            log.info(f"[eval] global_step={global_step}")
 
         if args.debug and is_main_process:
             cat_dims = sum(
@@ -1826,38 +1780,26 @@ def main():
                     #     if b_idx == 0:
                     #         log.info(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
 
+                # Head-B forward pass (logits)
                 lm_logits, struct_logits, eos_logits = model(
                     input_ids=orig_input_ids,
                     attention_mask=orig_attention_mask
                 )
-
-                # ---- DEBUG: spec/logit alignment (ALL-space) ----
-                if args.debug and args.unified_spec:
-                    assert struct_logits.shape[1] == len(headb_names_all), (
-                        f"logit dim mismatch: logits={struct_logits.shape[1]} "
-                        f"names_all={len(headb_names_all)}"
-                    )
                 
-                # ---- Unified-spec exam-type masking (LOGITS, pre-decoding) ----
-                struct_logits_masked = struct_logits
-                if args.unified_spec and FIELD_DICT is not None:
-                    exam_list = batch.get("exam_types", batch.get("exam_type", None))
-                    if exam_list is not None:
-                        struct_logits_masked = unified_spec_mask_logits(
-                            struct_logits,
-                            exam_list,
-                            headb_names_all=headb_names_all,
-                            FIELD_DICT=FIELD_DICT,
-                            neg_inf=-1e9,
-                        )
+                # if args.debug and b_idx == 0:
+                #     log.info(
+                #         f"[eval] spec.total_dim={spec.total_dim} "
+                #         f"struct_logits_dim={struct_logits.shape[1]} "
+                #         f"labels_struct_dim={labels_struct.shape[1]}"
+                #     )
+                #     assert struct_logits.shape[1] == spec.total_dim, \
+                #         f"struct_logits dim {struct_logits.shape[1]} != spec.total_dim {spec.total_dim}"
 
-                # ---- now freeze numpy views AFTER masking ----
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
-
-                logits_np = struct_logits_masked.detach().float().cpu().numpy()
+                logits_np = struct_logits.detach().float().cpu().numpy()
                 labels_np = labels_struct.detach().float().cpu().numpy()
-           
+                
                 # ---- Batch-local sanity dump (B-side, sample0, first batch only) ----
                 if args.debug and b_idx == 0:
                     try:
@@ -1885,12 +1827,11 @@ def main():
 
                         gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
                         gold0_core = core_only(gold0)
-                        
-                        topk0_pre  = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
-                        topk0_post= _topk_pred_names_for_families(struct_logits_masked[0], spec, headb_names, k=8)
+
+                        topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
 
                         predB0 = _decode_pred_names_from_logits(
-                            struct_logits_masked[0],
+                            struct_logits[0],
                             spec,
                             headb_names,
                             score_thresh=score_thresh,
@@ -1899,30 +1840,12 @@ def main():
                         )
                         predB0_core = core_only(predB0)
 
-                        p = torch.sigmoid(struct_logits_masked[0].float()).detach().cpu().numpy()
-                        order = np.argsort(-p)  # descending
-                        inv_rank = np.empty_like(order)
-                        inv_rank[order] = np.arange(len(order))
-                        name_to_idx = {n:i for i,n in enumerate(headb_names)}  # headb_names is ALL-space in unified
-
-                        for key in ["lesion_type:息肉", "actions:冷切", "actions:圈套"]:
-                            j = name_to_idx.get(key, None)
-                            if j is not None:
-                                log.info(
-                                    f"[eval/same0] rank({key})={int(inv_rank[j])} "
-                                    f"prob={p[j]:.6f}"
-                                )
-                            else:
-                                log.info(f"[eval/same0] rank({key})=NA (missing dim)")
-
-                        log.info(f"[eval/same0] rank({key})={int(inv_rank[j])} prob={p[j]:.6f}")
                         log.info(f"[eval/same0] exam0={ex_exam0} exam_for_names={exam_for_names(spec, ex_exam0)} score_thresh={score_thresh:.3f}")
                         log.info(f"[eval/same0] raw_headb_labels0={pretty_json(raw0)}")
                         log.info(f"[eval/same0] gold_B_names0(core)={gold0_core}")
-                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={topk_core_only(topk0_pre.get('segment', []), k=5)}")
-                        log.info(f"[eval/same0] pred_topk0(segment, post-mask)={topk_core_only(topk0_post.get('segment', []), k=5)}")
-                        log.info(f"[eval/same0] pred_topk0(lesion_type)={topk_core_only(topk0_post.get('lesion_type', []), k=5)}")
-                        log.info(f"[eval/same0] pred_topk0(actions, post-mask)={topk_core_only(topk0_post.get('actions', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(segment, pre-mask)={topk_core_only(topk0.get('segment', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(lesion_type)={topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                        log.info(f"[eval/same0] pred_topk0(actions)={topk_core_only(topk0.get('actions', []), k=5)}")
                         log.info(f"[eval/same0] pred_thresh_B_names0(post-mask, core)={predB0_core[:60]}")
 
                     except Exception as e:
@@ -1930,42 +1853,28 @@ def main():
 
                 # ---- DEBUG: gold label density on aligned dims (same space as consistency) ----
                 if args.debug and b_idx == 0:
-                    # 1) aligned boolean labels (same space as your same0 logs)
                     if len(B_idx) > 0:
                         y_true_dbg = (labels_np[:, B_idx] > 0.5)
                     else:
                         y_true_dbg = (labels_np > 0.5)
 
-                    # 2) dim names for the SAME aligned space
-                    #    use the same exam_for_names logic you use in [train/eval/same0]
-                    dim_names_all = spec_dim_names(spec, exam_for_names(spec, ex_exam0))
-                    if len(B_idx) > 0:
-                        dim_names_dbg = [dim_names_all[i] for i in B_idx]
-                    else:
-                        dim_names_dbg = dim_names_all
-
-                    # 3) overall + per-family mean positive count
-                    total_mean = y_true_dbg.sum(axis=1).mean()
-                    sample0_total = int(y_true_dbg[0].sum())
-
-                    def _fam_mean(prefix: str) -> float:
-                        idx = [i for i, n in enumerate(dim_names_dbg) if n.startswith(prefix + ":")]
-                        if not idx:
-                            return 0.0
-                        return float(y_true_dbg[:, idx].sum(axis=1).mean())
-
-                    seg_mean = _fam_mean("segment")
-                    lesion_mean = _fam_mean("lesion_type")
-                    act_mean = _fam_mean("actions")
-
                     log.info(
-                        "[debug/label_density] "
-                        f"true_slots/eg={total_mean:.2f} "
-                        f"segment={seg_mean:.2f} "
-                        f"lesion_type={lesion_mean:.2f} "
-                        f"actions={act_mean:.2f} "
-                        f"sample0={sample0_total}"
+                        f"[debug/label_density] "
+                        f"true_slots/eg={y_true_dbg.sum(axis=1).mean():.2f} "
+                        f"sample0={int(y_true_dbg[0].sum())}"
                     )
+                
+                if args.debug and b_idx == 0:
+                    def _count_in_span(name):
+                        s = next((x for x in spec.slots if x.name == name), None)
+                        if s is None: return None
+                        st, ed = int(s.start_idx), int(s.end_idx)
+                        return float((labels_np[:, st:ed] > 0.5).sum(axis=1).mean())
+
+                    seg_true = _count_in_span("segment")
+                    lt_true  = _count_in_span("lesion_type")
+                    act_true = _count_in_span("actions")
+                    log.info(f"[debug/label_by_slot] seg={seg_true} lesion_type={lt_true} actions={act_true}")
 
                 # Restrict to families for structural F1
                 Y_true_struct.append(labels_np)
@@ -2014,6 +1923,42 @@ def main():
                     # for slot_idx, s in enumerate(spec.slots):
                     #     st, ed = int(s.start_idx), int(s.end_idx)
                     #     Bbin[~eos_present[:, slot_idx], st:ed] = False
+                
+                    # ---- Unified-spec exam-type masking for segment dims ----
+                    seg_st = seg_ed = None
+                    seg_labels = None
+                    exam_list = None
+
+                    if args.unified_spec:
+                        exam_list = batch.get("exam_types", batch.get("exam_type", None))
+                        if exam_list is not None:
+                            if torch.is_tensor(exam_list):
+                                exam_list = exam_list.detach().cpu().tolist()
+                            else:
+                                exam_list = list(exam_list)
+
+                            seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
+                            if seg_slot is not None:
+                                seg_st, seg_ed = int(seg_slot.start_idx), int(seg_slot.end_idx)
+
+                                seg_labels = []
+                                for j in range(seg_st, seg_ed):
+                                    n = headb_names[j]
+                                    _, lab = (n.split(":", 1) + [""])[:2]
+                                    seg_labels.append(lab)
+
+                                seg_egd = set(FIELD_DICT["segments"]["EGD"])
+                                seg_col = set(FIELD_DICT["segments"]["Colonoscopy"])
+
+                                egd_mask = np.array([lab in seg_egd for lab in seg_labels], dtype=bool)
+                                col_mask = np.array([lab in seg_col for lab in seg_labels], dtype=bool)
+
+                                for i, ex in enumerate(exam_list):
+                                    ex_norm = str(ex).strip().lower()
+                                    if "colon" in ex_norm:
+                                        Bbin[i, seg_st:seg_ed] &= col_mask
+                                    elif ex_norm == "egd" or "gast" in ex_norm or "upper" in ex_norm:
+                                        Bbin[i, seg_st:seg_ed] &= egd_mask
                     
                     if args.debug and b_idx == 0 and exam_list is not None:
                         log.info(f"[debug/exam_used] exam0={exam_list[0]}")
@@ -2034,6 +1979,12 @@ def main():
                                 f"B_slots/eg={bb_post.sum(axis=1).mean():.2f} "
                                 f"sample0={int(bb_post[0].sum())}"
                             )
+
+                    # ---- debug (safe) ----
+                    if args.debug and b_idx == 0 and (exam_list is not None) and (seg_st is not None):
+                        bb_seg = Bbin[:, seg_st:seg_ed]
+                        log.info(f"[debug/exam_mask] exam0={exam_list[0]} seg_pred_pos0={int(bb_seg[0].sum())}")
+                        log.info(f"[debug/exam_mask] seg_pred_names0={[seg_labels[k] for k in np.where(bb_seg[0])[0].tolist()][:15]}")
 
                     # ---- debug: decoded Head-B bins (slot-aware) ----
                     if args.debug and b_idx == 0:
@@ -2125,86 +2076,6 @@ def main():
                     f"cat_mode=gate cat_conf_thresh=0.5 "
                     f"f1_macro={s['f1_macro']:.4f} f1_micro={s['f1_micro']:.4f}"
                 )
-            
-            # ---- debug-only: actions FP pressure metrics ----
-            if args.debug and is_main_process:
-                try:
-                    # Log schema info once (avoids spam)
-                    if not hasattr(evaluate, "_actions_dbg_logged"):
-                        try:
-                            log.info(f"[dbg/spec] slots={[ss.name for ss in spec.slots]}")
-                            log.info(f"[dbg/spec] actions_span={spec.span('actions')}")
-                        except Exception:
-                            pass
-                        evaluate._actions_dbg_logged = True
-
-                    # Guard: empty arrays
-                    if y_true.size == 0 or y_pred.size == 0:
-                        log.info("[eval/actions_fp] skipped (empty y_true/y_pred)")
-                    else:
-                        y_true_t = torch.from_numpy(y_true).to(device)
-                        y_pred_t = torch.from_numpy(y_pred).to(device)
-
-                        # 1) actions-only FP metrics (thresholded)
-                        actm = eval_actions_fp_metrics(
-                            y_true_struct=y_true_t,
-                            y_pred_logits=y_pred_t,
-                            spec=spec,
-                            score_thresh=score_thresh,
-                        )
-
-                        # 2) mean sigmoid prob on actions negatives/positives (continuous)
-                        sl = spec.span("actions")
-                        logits_a = y_pred_t[:, sl]
-                        labels_a = y_true_t[:, sl]
-
-                        sig_a = torch.sigmoid(logits_a)
-
-                        neg = (labels_a < 0.5)
-                        if neg.any():
-                            mean_neg_prob = sig_a[neg].mean().item()
-                            log.info(f"[eval/actions_prob] mean_sigmoid_neg={mean_neg_prob:.4f}")
-                        else:
-                            log.info("[eval/actions_prob] mean_sigmoid_neg=NA(no_neg)")
-
-                        pos = (labels_a >= 0.5)
-                        if pos.any():
-                            mean_pos_prob = sig_a[pos].mean().item()
-                            log.info(f"[eval/actions_prob] mean_sigmoid_pos={mean_pos_prob:.4f}")
-                        else:
-                            log.info("[eval/actions_prob] mean_sigmoid_pos=NA(no_pos)")
-
-                        if actm:
-                            log.info(
-                                "[eval/actions_fp] "
-                                f"num_pred={actm.get('actions/num_pred', 0.0):.3f} "
-                                f"tp={int(actm.get('actions/tp', 0))} "
-                                f"fp={int(actm.get('actions/fp', 0))} "
-                                f"fn={int(actm.get('actions/fn', 0))} "
-                                f"prec={actm.get('actions/precision', 0.0):.4f} "
-                                f"rec={actm.get('actions/recall', 0.0):.4f}"
-                            )
-                        else:
-                            log.info("[eval/actions_fp] skipped (no actions slot found)")
-
-                        # 3) Top FP action names (counts per dim)
-                        try:
-                            pred_a = (sig_a >= score_thresh)
-                            fp_a = pred_a & (labels_a < 0.5)  # [N, A] bool
-
-                            st, ed = int(sl.start), int(sl.stop)
-                            action_names = headb_names[st:ed]  # e.g. "actions:止血"
-
-                            fp_counts = fp_a.sum(dim=0).detach().cpu().tolist()
-                            top = sorted(range(len(fp_counts)), key=lambda i: fp_counts[i], reverse=True)[:10]
-                            top_str = [(action_names[i], int(fp_counts[i])) for i in top if fp_counts[i] > 0]
-
-                            log.info(f"[eval/actions_fp_top] {top_str}")
-                        except Exception as e:
-                            log.info(f"[eval/actions_fp_top] error: {type(e).__name__}: {e}")
-
-                except Exception as e:
-                    log.info(f"[eval/actions_fp] error: {type(e).__name__}: {e}")
 
             B_struct = struct_score(s["f1_macro"], s["f1_micro"], alpha=0.7)
         else:
@@ -2424,8 +2295,7 @@ def main():
         global_step = 0
         did_shape_assert = False
         probe_batch_fixed = None
-        headb_names = spec_dim_names(spec, "ALL" if args.unified_spec else args.exam_type)
-        headb_names_all = spec_dim_names(spec, "ALL") if args.unified_spec else None
+        headb_names = spec_dim_names(spec, None if args.unified_spec else args.exam_type)
         egd_only = set(FIELD_DICT["egd_specific"].keys())
         colon_only = {
             "bbps_right",
@@ -2434,11 +2304,7 @@ def main():
             "bbps_total",
             "withdrawal_time_min",
         }
-        struct_loss._hnm_actions_k = 6        
-        struct_loss._hnm_warmup_steps = 20     
-        struct_loss._hnm_lambda = 2.0
-        struct_loss._lam_sparse_actions = 0.5
-
+        
         # slot-level check
         if args.debug:
             has_egd_slots = any(s.name in egd_only for s in spec.slots)
@@ -2531,54 +2397,12 @@ def main():
                         input_ids=input_ids,
                         attention_mask=attention_mask
                     )
-
-                    if args.debug and args.unified_spec:
-                        assert struct_logits.shape[1] == len(headb_names_all), (
-                            f"logit dim mismatch: logits={struct_logits.shape[1]} "
-                            f"names_all={len(headb_names_all)}"
-                        )
-
-                    will_step = (accum_count + 1) >= args.accum_steps
-                    gs_probe = global_step + 1
-                    # ---- Unified-spec exam-type masking (LOGITS) ----
-                    struct_logits_masked = struct_logits
-                    if args.unified_spec and FIELD_DICT is not None:
-                        exam_list = batch.get("exam_types", batch.get("exam_type", None))
-                        if exam_list is not None:
-                            struct_logits_masked = unified_spec_mask_logits(
-                                struct_logits,
-                                exam_list,
-                                headb_names_all=headb_names_all,
-                                FIELD_DICT=FIELD_DICT,
-                                neg_inf=-1e9,
-                            )
-
-                    # ---- rank probe (train) ----                   
-                    if will_step and args.debug and is_main_process and gs_probe in {1,5,10,20,30,50,100,200}:
-                        with torch.no_grad():
-                            p = torch.sigmoid(struct_logits_masked[0].float()).detach().cpu().numpy()
-                            order = np.argsort(-p)
-                            inv_rank = np.empty_like(order)
-                            inv_rank[order] = np.arange(len(order))
-
-                            name_to_idx = {n: i for i, n in enumerate(headb_names_all)}  # ALL-space
-                            for key in ["lesion_type:息肉", "actions:冷切", "actions:圈套"]:
-                                j = name_to_idx.get(key)
-                                if j is not None:
-                                    log.info(
-                                        f"[train/rank_probe] gs={gs_probe} "
-                                        f"rank({key})={int(inv_rank[j])} prob={p[j]:.6f}"
-                                    )
-
-                    struct_loss._global_step = global_step if train_model.training else -1
-
                     loss, parts = total_loss(
                         lm_logits, labels_text,
-                        struct_logits_masked, labels_struct,
+                        struct_logits, labels_struct,
                         eos_logits, labels_eos,
                         spec, W,
                         eos_keep_families={"segment","lesion_type","actions"},
-                        frozen_pos_weight_by_slot=pos_weight_by_slot,
                     )
 
                     # ---- non-finite loss guard (every batch) ----
@@ -2613,9 +2437,27 @@ def main():
                             gold0 = _decode_gold_names_from_packed(labels_struct[0], spec, headb_names)
                             gold0_core = core_only(gold0)
 
+                            # topk (multilabel slots only) and threshold decode (PRE-MASK in train)
+                            topk0 = _topk_pred_names_for_families(struct_logits[0], spec, headb_names, k=8)
+                            predB0_pre = _decode_pred_names_from_logits(
+                                struct_logits[0],
+                                spec,
+                                headb_names,
+                                score_thresh=args.score_thresh,
+                                exam_type=None,           # IMPORTANT: pre-mask in train
+                                FIELD_DICT=None,
+                            )
+                            predB0_pre_core = core_only(predB0_pre)
+
                             log.info(f"[train/same0] exam0={ex_exam0} exam_for_names={exam_for_names(spec, ex_exam0)} score_thresh={args.score_thresh}")
                             log.info(f"[train/same0] raw_headb_labels0={pretty_json(raw0)}")
                             log.info(f"[train/same0] gold_B_names0(core)={gold0_core}")
+
+                            log.info(f"[train/same0] pred_topk0(segment)={topk_core_only(topk0.get('segment', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(lesion_type)={topk_core_only(topk0.get('lesion_type', []), k=5)}")
+                            log.info(f"[train/same0] pred_topk0(actions)={topk_core_only(topk0.get('actions', []), k=5)}")
+
+                            log.info(f"[train/same0] pred_thresh_B_names0(pre-mask, core)={predB0_pre_core[:60]}")
 
                         except Exception as e:
                             log.info(f"[train/same0] skipped: {type(e).__name__}: {e}")
@@ -2626,12 +2468,21 @@ def main():
                         log.warning(f"[warn] ep{ep} step{step}: zero LM targets in batch; continuing")
                         # you can choose to continue; lm_loss will return 0.0 now
 
+                    # Skip non-finite losses (defensive during debugging)
+                    if not torch.isfinite(torch.as_tensor(parts["L_total"])):
+                        log.warning(f"[warn] ep{ep} step{step}: non-finite loss: {parts}")
+                        if use_deepspeed:
+                            train_model.zero_grad()
+                        else:
+                            optim.zero_grad(set_to_none=True)
+                        continue
+
                     # ---- one-time diagnostics & shape sanity ----
                     if not did_shape_assert:
                         # 1) Check all logits for NaNs / Infs
                         for nm, t in [
                             ("lm_logits", lm_logits),
-                            ("struct_logits_masked", struct_logits_masked),  # <-- use masked
+                            ("struct_logits", struct_logits),
                             ("eos_logits", eos_logits),
                         ]:
                             if not torch.isfinite(t).all():
@@ -2650,11 +2501,10 @@ def main():
                                 raise RuntimeError(f"Non-finite {nm}")
 
                         # 3) Shape match once
-                        sdim = struct_logits_masked.shape[-1]  # <-- masked
-                        edim = eos_logits.shape[-1]
+                        sdim, edim = struct_logits.shape[-1], eos_logits.shape[-1]
                         if sdim != spec.total_dim or edim != len(spec.slots):
                             log.warning(
-                                f"[shape-mismatch] struct_logits_masked={struct_logits_masked.shape}, eos_logits={eos_logits.shape}, "
+                                f"[shape-mismatch] struct_logits={struct_logits.shape}, eos_logits={eos_logits.shape}, "
                                 f"spec.total_dim={spec.total_dim}, num_slots={len(spec.slots)}"
                             )
                         assert sdim == spec.total_dim and edim == len(spec.slots)
@@ -2700,17 +2550,6 @@ def main():
                             scaler.update()
                         else:
                             optim.step()
-                        
-                        # ---- debug: compare weight AFTER the first optimizer step ----
-                        if args.debug and is_main_process and hasattr(model, "_w_ref_name") and not hasattr(model, "_w_changed_printed"):
-                            m_for_w = train_model.module if use_deepspeed else model
-                            for n, p in m_for_w.named_parameters():
-                                if n == model._w_ref_name:
-                                    cur = p.data.detach().float().view(-1)[:50].cpu()
-                                    diff = (cur - model._w_ref).abs().mean().item()
-                                    log.info(f"[train/w_change] param={n} mean_abs_diff={diff:.8f}")
-                                    model._w_changed_printed = True
-                                    break
 
                         # Non-DeepSpeed path: always zero grads here
                         optim.zero_grad(set_to_none=True)
@@ -3295,4 +3134,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
