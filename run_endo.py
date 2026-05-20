@@ -1543,6 +1543,18 @@ def main():
         # 3) names
         idxs = torch.where(ybin)[0].tolist()
         return [headb_names[i] for i in idxs]
+    
+    def _names_from_bin(ybin_1d: np.ndarray, headb_names: list[str]) -> list[str]:
+        idxs = np.where(ybin_1d)[0].tolist()
+        return [headb_names[i] for i in idxs]
+    
+    def _keep_families(names: list[str], families: set[str]) -> list[str]:
+        out = []
+        for n in names:
+            fam = (n.split(":", 1)[0].strip() if isinstance(n, str) else "")
+            if fam in families:
+                out.append(n)
+        return out
 
     @torch.no_grad()
     def evaluate(
@@ -1623,8 +1635,11 @@ def main():
 
         # 2) Accumulators
         preds_text, refs_text = [], []
+        preds_headB_names, gold_headB_names = [], []
         Y_true_struct, Y_pred_struct = [], []
         Y_from_text_inter, Y_from_headB_inter = [], []
+        inputs_text = []
+        exam_types_all = []
 
         # Debug-only sparsity / overlap stats (aligned B_idx space)
         A_slot_counts = []   
@@ -1655,6 +1670,40 @@ def main():
                 orig_attention_mask = batch["attention_mask"].to(device)
                 labels_text         = batch["labels_text"].to(device)
                 labels_struct       = batch["labels_struct"].to(device)
+
+                # collect exam_type for CSV
+                exam_raw = batch.get("exam_types", batch.get("exam_type", None))
+
+                if exam_raw is None:
+                    exam_types_all.extend([None] * orig_input_ids.size(0))
+                else:
+                    # normalize to python list
+                    if torch.is_tensor(exam_raw):
+                        exam_list = exam_raw.detach().cpu().tolist()
+                    elif isinstance(exam_raw, (list, tuple)):
+                        exam_list = list(exam_raw)
+                    else:
+                        exam_list = [exam_raw]
+
+                    # safety: ensure length matches batch
+                    if len(exam_list) != orig_input_ids.size(0):
+                        log.info(
+                            f"[warn] exam_list len={len(exam_list)} "
+                            f"!= batch={orig_input_ids.size(0)}"
+                        )
+                        if len(exam_list) == 1:
+                            exam_list = exam_list * orig_input_ids.size(0)
+                        else:
+                            exam_list = (exam_list + [None] * orig_input_ids.size(0))[:orig_input_ids.size(0)]
+
+                    exam_types_all.extend(exam_list)
+
+                # decode input text (prompt side)
+                ids_list  = orig_input_ids.detach().cpu().tolist()
+                mask_list = orig_attention_mask.detach().cpu().tolist()
+                for row_ids, row_mask in zip(ids_list, mask_list):
+                    real_ids = [int(t) for t, m in zip(row_ids, row_mask) if m == 1]
+                    inputs_text.append(tok.decode(real_ids, skip_special_tokens=False))
 
                 # ---- debug prints ONLY ----
                 if args.debug and b_idx == 0:
@@ -1936,6 +1985,12 @@ def main():
                                 exam_list = exam_list.detach().cpu().tolist()
                             else:
                                 exam_list = list(exam_list)
+                            
+                            if len(exam_list) != Bbin.shape[0]:
+                                log.info(
+                                    f"[warn] exam_list len={len(exam_list)} "
+                                    f"!= batch={Bbin.shape[0]}"
+                                )
 
                             seg_slot = next((s for s in spec.slots if s.name == "segment"), None)
                             if seg_slot is not None:
@@ -1953,13 +2008,21 @@ def main():
                                 egd_mask = np.array([lab in seg_egd for lab in seg_labels], dtype=bool)
                                 col_mask = np.array([lab in seg_col for lab in seg_labels], dtype=bool)
 
-                                for i, ex in enumerate(exam_list):
+                                for bi, ex in enumerate(exam_list):
                                     ex_norm = str(ex).strip().lower()
                                     if "colon" in ex_norm:
-                                        Bbin[i, seg_st:seg_ed] &= col_mask
+                                        Bbin[bi, seg_st:seg_ed] &= col_mask
                                     elif ex_norm == "egd" or "gast" in ex_norm or "upper" in ex_norm:
-                                        Bbin[i, seg_st:seg_ed] &= egd_mask
-                    
+                                        Bbin[bi, seg_st:seg_ed] &= egd_mask
+
+                    # ---- Collect Head-B decoded names AFTER masking (or no-op if not unified_spec) ----
+                    Bsz = int(Bbin.shape[0])
+                    for bi in range(Bsz):
+                        preds_headB_names.append(_names_from_bin(Bbin[bi], headb_names))
+
+                        gold_all = _decode_gold_names_from_packed(labels_struct[bi], spec, headb_names)
+                        gold_headB_names.append(_keep_families(gold_all, families))
+
                     if args.debug and b_idx == 0 and exam_list is not None:
                         log.info(f"[debug/exam_used] exam0={exam_list[0]}")
             
@@ -2181,6 +2244,10 @@ def main():
             "E_idx": E_idx if FIELD_DICT else [], "B_idx": B_idx if FIELD_DICT else [],
             "headb_names": headb_names, "index_to_name": index_to_name,
             "preds_text": preds_text,"refs_text": refs_text,
+            "preds_headB_names": preds_headB_names,
+            "gold_headB_names": gold_headB_names,
+            "inputs_text": inputs_text,
+            "exam_types": exam_types_all,
         }
     
     if args.mode == "train":
@@ -3098,8 +3165,10 @@ def main():
             test_batches = args.num_eval_batches
             if test_batches <= 0:
                 test_batches = len(dl_test)
+
+            # IMPORTANT: pass the wrapper `model`, not `base_model`
             test_res = evaluate(
-                model=base_model,
+                model=model,   # <-- change this
                 data_loader=dl_test,
                 tok=tok,
                 FIELD_DICT=FIELD_DICT,
@@ -3112,18 +3181,43 @@ def main():
                 wandb_run=wandb_run,
                 score_thresh=args.score_thresh,
             )
-
+            
+            exam_types = test_res.get("exam_types", [])
+            inputs = test_res.get("inputs_text", [])
             preds = test_res.get("preds_text", [])
             refs  = test_res.get("refs_text", [])
 
+            # masked Head-B names (post unified-spec masking)
+            predsB = test_res.get("preds_headB_names", [])
+            goldB  = test_res.get("gold_headB_names", [])
+
+            # Optional sanity log (first 3)
+            if args.debug:
+                show_n = min(3, len(predsB), len(goldB), len(exam_types))
+                for i in range(show_n):
+                    log.info(f"[test/headB_names] i={i}")
+                    log.info(f"  goldB: {goldB[i][:60]}")
+                    log.info(f"  predB: {predsB[i][:60]}")
+
             # Export to CSV for manual inspection / comparison
             rows_out = []
-            for i, (p, r) in enumerate(zip(preds, refs)):
-                rows_out.append({
+            n = min(len(preds), len(refs), len(inputs))
+            # if headB lists are shorter for any reason, don’t crash
+            nB = min(len(predsB), len(goldB))
+
+            for i in range(n):
+                row = {
                     "idx": i,
-                    "pred_text": p,
-                    "ref_text": r,
-                })
+                    "exam_type": exam_types[i],
+                    "input_text": inputs[i],
+                    "pred_text": preds[i],
+                    "ref_text": refs[i],
+                }
+                if i < nB:
+                    row["pred_headB_names"] = json.dumps(predsB[i], ensure_ascii=False)
+                    row["gold_headB_names"] = json.dumps(goldB[i], ensure_ascii=False)
+                rows_out.append(row)
+
             df_out = pd.DataFrame(rows_out)
             df_out.to_csv(args.test_output, index=False, encoding="utf-8-sig")
 
