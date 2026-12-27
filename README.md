@@ -171,6 +171,23 @@ python run_endo.py --mode test \
 
 Scores are printed to the log. The output CSV contains the input, generated text, reference text and structured labels for every case, so **treat it as patient data**.
 
+### LoRA (optional)
+
+To train a LoRA adapter instead of all the backbone's weights, add these options to the training command and use a separate `--save_dir`:
+
+```bash
+  --lora --r 8 --lora_alpha 16 --lora_dropout 0.05 \
+  --save_dir ckpts/dual_head_lora
+```
+
+LoRA is applied to the shared backbone, whose original weights stay frozen. Head-B and the EOS head are small, newly initialized layers, so they are trained normally. Each checkpoint folder contains the LoRA adapter and a separate `heads.pt` file with the weights of these two heads. To evaluate, add `--lora` to the evaluation command and pass the checkpoint folder:
+
+```bash
+  --lora --resume ckpts/dual_head_lora/best_lora
+```
+
+The paper's results use full fine-tuning; no LoRA results are reported. Continuing training from a LoRA checkpoint is not currently supported.
+
 ### Common options
 
 | Option | Purpose |
