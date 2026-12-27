@@ -285,6 +285,33 @@ def get_vocab_rows_from_adapter(adapter_dir: str) -> int | None:
             return sd[k].shape[0]
     return None
 
+LORA_HEADS_FILE = "heads.pt"
+
+def save_lora_checkpoint(model, out_dir: str) -> None:
+    """Save the LoRA adapter plus everything outside the backbone (pool, Head-B, EOS head)."""
+    model.backbone.save_pretrained(out_dir)
+    heads = {
+        k: v.detach().cpu()
+        for k, v in model.state_dict().items()
+        if not k.startswith("backbone.")
+    }
+    torch.save(heads, os.path.join(out_dir, LORA_HEADS_FILE))
+
+def load_lora_heads(model, adapter_dir: str) -> bool:
+    """Load the heads saved next to a LoRA adapter. Returns False if the file is absent."""
+    path = os.path.join(adapter_dir, LORA_HEADS_FILE)
+    if not os.path.exists(path):
+        return False
+    heads = torch.load(path, map_location="cpu")
+    result = model.load_state_dict(heads, strict=False)
+    missing = [k for k in result.missing_keys if not k.startswith("backbone.")]
+    if missing or result.unexpected_keys:
+        raise RuntimeError(
+            f"{path} does not match the model heads: "
+            f"missing={missing} unexpected={list(result.unexpected_keys)}"
+        )
+    return True
+
 def norm_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", s)
     s = re.sub(r"\s+", " ", s)
@@ -749,10 +776,11 @@ def main():
     # 2) Make tokenizer/backbone shapes align BEFORE LoRA wrapping
     # (Must run AFTER pad/eos special-token handling above)
 
-    if args.resume and args.lora:
-        v_ckpt = get_vocab_rows_from_adapter(args.resume)
-        assert v_ckpt is not None, f"could not read vocab rows from adapter at {args.resume}"
+    # PEFT stores embeddings in the adapter only if they were resized or targeted.
+    # If they are absent, align to the tokenizer exactly as in training.
+    v_ckpt = get_vocab_rows_from_adapter(args.resume) if (args.resume and args.lora) else None
 
+    if v_ckpt is not None:
         v_tok = len(tok)
         assert v_ckpt >= v_tok, (
             f"Adapter embed_rows={v_ckpt} < len(tokenizer)={v_tok}. "
@@ -799,6 +827,13 @@ def main():
                 model.backbone,
                 args.resume,
             )
+            if load_lora_heads(model, args.resume):
+                log.info(f"[lora] loaded Head-B and EOS head from {args.resume}/{LORA_HEADS_FILE}")
+            else:
+                log.warning(
+                    f"[lora] {LORA_HEADS_FILE} not found in {args.resume}: Head-B and the EOS head are "
+                    "randomly initialized, so StructScore, ConsistScore and EndoScore are not meaningful."
+                )
         else:
             lora_config = LoraConfig(
                 r=args.r,
@@ -3055,11 +3090,11 @@ def main():
             if args.save and is_main_process:
                 # Per-epoch save
                 if args.lora:
-                    # Save ONLY the LoRA adapter (small) from the backbone
+                    # Save the LoRA adapter (small) from the backbone + the heads
                     adapter_dir = os.path.join(args.save_dir, f"epoch{ep}_lora")
                     os.makedirs(adapter_dir, exist_ok=True)
 
-                    base_model.backbone.save_pretrained(adapter_dir)
+                    save_lora_checkpoint(base_model, adapter_dir)
 
                     # Add a tiny meta file with run-specific info (handy when resuming)
                     try:
@@ -3085,7 +3120,7 @@ def main():
                             best_epoch = ep
                             best_dir = os.path.join(args.save_dir, "best_lora")
                             os.makedirs(best_dir, exist_ok=True)
-                            base_model.backbone.save_pretrained(best_dir)
+                            save_lora_checkpoint(base_model, best_dir)
                             try:
                                 with open(os.path.join(best_dir, "meta.json"), "w") as f:
                                     json.dump(
