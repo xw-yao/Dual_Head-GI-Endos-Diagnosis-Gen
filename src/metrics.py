@@ -379,13 +379,13 @@ def endo_score(
     weights: Dict[str, float] = None
 ) -> float:
     """
-    EndoScore = wA*Text + wB*Struct + wAB*Consistency; defaults (0.4, 0.4, 0.2).
+    EndoScore = wA*Text + wB*Struct + wAB*Consistency; defaults (0.6, 0.3, 0.1).
     """
     if weights is None:
-        weights = {"A": 0.4, "B": 0.4, "AB": 0.2}
-    wA = float(weights.get("A", 0.4))
-    wB = float(weights.get("B", 0.4))
-    wAB = float(weights.get("AB", 0.2))
+        weights = {"A": 0.6, "B": 0.3, "AB": 0.1}
+    wA = float(weights.get("A", 0.6))
+    wB = float(weights.get("B", 0.3))
+    wAB = float(weights.get("AB", 0.1))
     s = wA + wB + wAB
     if s <= 0: s = 1.0
     wA, wB, wAB = wA/s, wB/s, wAB/s
