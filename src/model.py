@@ -73,7 +73,7 @@ class DualHeadLM(nn.Module):
             raise RuntimeError("[DualHeadLM] hidden_states is None; ensure output_hidden_states=True")
         seq = out.hidden_states[-1]  # [B, T, d_model]
 
-        # Masked mean-pool
+        # Masked mean-pool (structured head)
         if attention_mask is None:
             pooled = seq.mean(dim=1)
         else:
@@ -91,8 +91,20 @@ class DualHeadLM(nn.Module):
         h_s = self.act(self.struct_head_fc1(h))
         struct_logits = self.struct_head_fc2(h_s)  # [B, total_dim]
 
-        # EOS head
-        h_e = self.act(self.eos_fc1(h))
+        # EOS head: reads the hidden state of the last non-pad token. In training,
+        # EndoDataset ends every sequence with EOS, so this is the EOS state.
+        # (With prompt-only input there is no EOS; eos_logits are not used there.)
+        B, T = seq.shape[:2]
+        if attention_mask is None:
+            last_pos = torch.full((B,), T - 1, dtype=torch.long, device=seq.device)
+        else:
+            positions = torch.arange(T, device=seq.device)
+            last_pos = (attention_mask.to(seq.device).long() * positions).argmax(dim=1)
+        eos_state = seq[torch.arange(B, device=seq.device), last_pos]  # [B, d_model]
+        eos_state = eos_state.to(dtype=head_dtype, device=head_device)
+
+        h_eos = self.dropout(self.act(self.pool(eos_state)))
+        h_e = self.act(self.eos_fc1(h_eos))
         eos_logits = self.eos_fc2(h_e)             # [B, num_slots]
 
         return lm_logits, struct_logits, eos_logits
