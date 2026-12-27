@@ -107,13 +107,13 @@ def parse_args():
     # losses
     ap.add_argument("--w_text", type=float, default=1.0)
     ap.add_argument("--w_struct", type=float, default=0.5)
-    ap.add_argument("--w_eos", type=float, default=0.0)
+    ap.add_argument("--w_eos", type=float, default=0.3)
 
     # metrices
     metric_group = ap.add_argument_group("EndoScore / metric weights")
-    metric_group.add_argument("--metric_wA", type=float, default=0.5,)
+    metric_group.add_argument("--metric_wA", type=float, default=0.6,)
     metric_group.add_argument("--metric_wB", type=float, default=0.3,)
-    metric_group.add_argument("--metric_wAB", type=float, default=0.2,)
+    metric_group.add_argument("--metric_wAB", type=float, default=0.1,)
 
     ap.add_argument(
         "--score_thresh",
@@ -1829,10 +1829,12 @@ def main():
                     #     if b_idx == 0:
                     #         log.info(f"[debug] refs_text0: {refs_text_batch[0][:120] if refs_raw else ''}")
 
-                # Head-B forward pass (logits)
+                # Head-B forward pass (logits) on the prompt only (findings).
+                # orig_input_ids also contains the reference diagnosis/advice,
+                # which must not be visible to Head-B at evaluation time.
                 lm_logits, struct_logits, eos_logits = model(
-                    input_ids=orig_input_ids,
-                    attention_mask=orig_attention_mask
+                    input_ids=input_ids,
+                    attention_mask=attention_mask
                 )
                 
                 # if args.debug and b_idx == 0:
